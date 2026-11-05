@@ -109,6 +109,19 @@ ServoDecision decide_servo(
     }
   }
 
+  // Before the first ServoJ nothing is queued, and the arm moves from where it IS (within
+  // start_drift_deg of where the driver started): the step is the longer of the two
+  // (Codex, on #3).
+  if (!history.any_sent) {
+    for (std::size_t i = 0; i < 6; ++i) {
+      const double from_arm = std::fabs(command_deg[i] - measured_deg[i]);
+      if (from_arm > largest_step_deg) {
+        largest_step_deg = from_arm;
+        largest_axis = i;
+      }
+    }
+  }
+
   // REFUSED, NOT CLAMPED. A clamped step makes the arm quietly fall behind the trajectory
   // the controller believes it is following.
   const double t_s = servo_t_s(since_previous_s, limits);

@@ -95,6 +95,19 @@ TEST(ServoPolicy, JudgesWhatIsWrittenNotWhatWasAsked)
   EXPECT_DOUBLE_EQ(d.command_deg[0], 0.9999);
 }
 
+TEST(ServoPolicy, TheFirstStepIsMeasuredFromTheArmTooWhenItHasDrifted)
+{
+  // Started at 0, the arm reads -0.09 (within the drift allowed), and the target is +1.2:
+  // the arm would move 1.29 in 40 ms, more than the 1.2 allowed.
+  ServoHistory h;
+  EXPECT_EQ(
+    decide_servo({1.2, 0, 0, 0, 0, 0}, {-0.09, 0, 0, 0, 0, 0}, h, 0, 0.04, kLimits).action,
+    ServoAction::kFault);
+  EXPECT_EQ(
+    decide_servo({1.1, 0, 0, 0, 0, 0}, {-0.09, 0, 0, 0, 0, 0}, h, 0, 0.04, kLimits).action,
+    ServoAction::kSend);
+}
+
 TEST(ServoPolicy, SendsAStepWithinTheLimit)
 {
   ServoHistory h;
