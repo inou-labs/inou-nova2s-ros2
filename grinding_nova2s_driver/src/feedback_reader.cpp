@@ -11,6 +11,13 @@ bool FeedbackReader::start(
   const std::string & host, std::uint16_t port, int connect_timeout_ms, std::string * why)
 {
   stop();
+  {
+    // Nothing from a previous connection may answer for this one: a packet kept from before
+    // would pass the RobotType check for whatever is on the end now (Codex, on #3).
+    std::lock_guard<std::mutex> lock(mutex_);
+    latest_.reset();
+    problem_.clear();
+  }
   if (!socket_.connect(host, port, connect_timeout_ms, why)) {return false;}
   connected_ = true;
   running_ = true;

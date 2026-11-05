@@ -109,6 +109,16 @@ TEST_F(Nova2sSystemTest, RefusesToConfigureAnotherModel)
   EXPECT_EQ(fake.sentences().size(), 0u);
 }
 
+TEST_F(Nova2sSystemTest, ReconfiguringJudgesTheControllerNowOnTheEndNotTheOneBefore)
+{
+  ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
+  ASSERT_EQ(hw->on_configure(state), CallbackReturn::SUCCESS);
+  ASSERT_EQ(hw->on_cleanup(state), CallbackReturn::SUCCESS);
+  fake.knobs.robot_type = 101;
+  std::this_thread::sleep_for(50ms);
+  EXPECT_EQ(hw->on_configure(state), CallbackReturn::FAILURE);
+}
+
 TEST_F(Nova2sSystemTest, RefusesToConfigureWhenTheCommandPortIsTaken)
 {
   TcpSocket other;
@@ -263,12 +273,11 @@ TEST_F(Nova2sSystemTest, FaultsWhenSomethingElseMovesTheArm)
   ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
   ASSERT_TRUE(activate());
   ASSERT_EQ(run(400ms, ramp), return_type::OK) << hw->fault();
-  // A command this driver did not send, while the driver holds, gets a later queue id; it is
-  // seen when the driver next has something to send. (Not when the driver's next ServoJ is
-  // accepted first: then the driver's id is the later one. docs/nova2s-driver-design.md §9.)
+  // A command this driver did not send gets a later queue id, and it is seen while the
+  // driver holds its target. (Not when the driver's next ServoJ is accepted first: then the
+  // driver's id is the later one. docs/nova2s-driver-design.md §9.)
   fake.move_by_itself({6, 0, 0, 0, 0, 0}, 0.5);
-  ASSERT_EQ(run(100ms, ramp), return_type::OK) << hw->fault();
-  EXPECT_EQ(run(300ms, [](double t) {return 5.0 - 2.0 * (t - 0.5);}), return_type::ERROR);
+  EXPECT_EQ(run(300ms, ramp), return_type::ERROR);
   EXPECT_NE(hw->fault().find("something else"), std::string::npos) << hw->fault();
 }
 

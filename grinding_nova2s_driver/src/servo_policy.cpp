@@ -43,6 +43,16 @@ ServoDecision decide_servo(
     }
   }
 
+  // Something else commanding the controller is looked for on EVERY tick once anything was
+  // sent, holding or not: an unchanged target is exactly when another source would move the
+  // arm unnoticed (Codex, on #3).
+  if (history.any_sent && current_command_id > history.last_sent_id) {
+    return {ServoAction::kFault,
+      "the controller is running queue id " + std::to_string(current_command_id) +
+      ", later than any ServoJ this driver sent (" + std::to_string(history.last_sent_id) +
+      "): something else is commanding it"};
+  }
+
   // Stopped where the arm was, after the controller asked for it. Sending the parked command
   // would drive the arm back over the distance it took to stop; nothing is sent until the
   // controller asks for something else (a new trajectory starts from the measured state).
@@ -92,12 +102,6 @@ ServoDecision decide_servo(
   }
 
   if (history.any_sent) {
-    if (current_command_id > history.last_sent_id) {
-      return {ServoAction::kFault,
-        "the controller is running queue id " + std::to_string(current_command_id) +
-        ", later than any ServoJ this driver sent (" + std::to_string(history.last_sent_id) +
-        "): something else is commanding it"};
-    }
     // The one running is current_command_id; everything after it is queued, not started.
     // Before the first of ours starts, the controller still names whatever it ran last.
     const std::uint64_t not_started = current_command_id < history.first_sent_id ?

@@ -128,5 +128,11 @@ TEST(ServoPolicy, FaultsWhenTheControllerRunsSomethingItWasNotSentByThisDriver)
   ServoHistory h;
   h.any_sent = true;
   h.last_sent_id = 110;
+  h.last_sent_deg = {0.5, 0, 0, 0, 0, 0};
+  EXPECT_EQ(decide_servo({0.6, 0, 0, 0, 0, 0}, Z, h, 111, 0.04, kLimits).action, ServoAction::kFault);
+  // Also while holding the same target, and while parked.
+  EXPECT_EQ(decide_servo({0.5, 0, 0, 0, 0, 0}, Z, h, 111, 0.04, kLimits).action, ServoAction::kFault);
+  h.parked = true;
+  h.parked_command_deg = {0.5, 0, 0, 0, 0, 0};
   EXPECT_EQ(decide_servo({0.5, 0, 0, 0, 0, 0}, Z, h, 111, 0.04, kLimits).action, ServoAction::kFault);
 }
