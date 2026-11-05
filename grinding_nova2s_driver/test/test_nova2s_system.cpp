@@ -391,6 +391,18 @@ TEST_F(Nova2sSystemTest, AStopNotConfirmedIsNotForgottenUntilConfiguredAgain)
   EXPECT_EQ(hw->on_activate(state), CallbackReturn::SUCCESS);
 }
 
+TEST_F(Nova2sSystemTest, StopsWhenTheControllerManagerStopsWriting)
+{
+  ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
+  ASSERT_TRUE(activate());
+  ASSERT_EQ(run(150ms, ramp), return_type::OK) << hw->fault();
+  // The loop stalls; the feedback goes on.
+  std::this_thread::sleep_for(200ms);
+  EXPECT_EQ(fake.count("Stop"), 1u);
+  EXPECT_NE(hw->fault().find("has not written"), std::string::npos) << hw->fault();
+  EXPECT_EQ(run(50ms, ramp), return_type::ERROR);
+}
+
 TEST_F(Nova2sSystemTest, ACommandThatIsNotANumberMidMotionStopsTheArm)
 {
   ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);

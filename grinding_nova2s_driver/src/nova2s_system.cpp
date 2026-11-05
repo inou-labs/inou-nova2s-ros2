@@ -222,6 +222,7 @@ CallbackReturn Nova2sSystem::on_activate(const rclcpp_lifecycle::State &)
   {
     std::lock_guard<std::mutex> lock(mutex_);
     latest_command_deg_ = f.q_actual_deg;
+    latest_command_at_ = Clock::now();
     fault_.clear();
   }
   history_ = ServoHistory{};
@@ -315,6 +316,7 @@ return_type Nova2sSystem::write(const rclcpp::Time &, const rclcpp::Duration &)
   auto command = to_controller_deg(position_commands_rad_);
   std::lock_guard<std::mutex> lock(mutex_);
   latest_command_deg_ = command;
+  latest_command_at_ = Clock::now();
   return return_type::OK;
 }
 
@@ -482,9 +484,23 @@ void Nova2sSystem::servo_loop()
     if (next < Clock::now()) {next = Clock::now() + period;}
 
     std::array<double, 6> command;
+    Clock::time_point command_at;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       command = latest_command_deg_;
+      command_at = latest_command_at_;
+    }
+    // The controller manager calls write() every cycle. A command older than stale_after_ms
+    // means its loop has stopped while these threads have not: nothing it asked for then is
+    // sent now, and what was sent is stopped (Codex, on #3).
+    const double command_age_ms =
+      std::chrono::duration<double, std::milli>(Clock::now() - command_at).count();
+    if (command_age_ms > config_.stale_after_ms) {
+      raise_fault(
+        "the controller manager has not written a command for " +
+        std::to_string(static_cast<int>(command_age_ms)) + " ms (stale_after_ms " +
+        std::to_string(config_.stale_after_ms) + ")", true);
+      continue;
     }
     auto sample = feedback_.latest();
     if (!sample) {

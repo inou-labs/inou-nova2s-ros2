@@ -10,6 +10,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <string>
@@ -92,6 +93,7 @@ private:
   // mutex_: two hardware components in one process must not share one (Codex, on #3).
   std::condition_variable wake_;
   std::array<double, 6> latest_command_deg_{};  // controller order, handed to the servo thread
+  std::chrono::steady_clock::time_point latest_command_at_{};  // when write() last ran
   std::string fault_;
   ServoHistory history_;  // servo thread only, once it runs
 };
