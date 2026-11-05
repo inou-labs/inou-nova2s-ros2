@@ -15,6 +15,9 @@ struct ServoLimits
   double max_joint_velocity_deg_s = 0.0; // a step longer than this x t is refused
   std::uint64_t max_queued = 0;          // ServoJ sent but not yet started, at most
   double hold_epsilon_deg = 1e-4;        // a command closer than this to the last one is "held"
+  // Before the first ServoJ (after activation or a resume) the arm must still be within this
+  // of where the driver started from: the step limit is measured from there.
+  double start_drift_deg = 0.1;
 };
 
 enum class ServoAction

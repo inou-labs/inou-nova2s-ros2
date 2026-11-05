@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 
 namespace grinding_nova2s_driver
@@ -71,10 +72,16 @@ bool TcpSocket::connect(
 TcpSocket::Io TcpSocket::send_all(const std::string & data, int timeout_ms)
 {
   if (fd_ < 0) {return Io::kFailed;}
+  // ONE deadline for the whole sentence: a peer that takes it a few bytes at a time must not
+  // get a fresh timeout for each (Codex, on #3).
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
   std::size_t sent = 0;
   while (sent < data.size()) {
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+      deadline - std::chrono::steady_clock::now()).count();
+    if (left <= 0) {return Io::kTimedOut;}
     pollfd p{fd_, POLLOUT, 0};
-    int rc = ::poll(&p, 1, timeout_ms);
+    int rc = ::poll(&p, 1, static_cast<int>(left));
     if (rc == 0) {return Io::kTimedOut;}
     if (rc < 0) {
       if (errno == EINTR) {continue;}

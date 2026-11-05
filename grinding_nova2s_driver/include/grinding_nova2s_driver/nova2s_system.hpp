@@ -58,7 +58,8 @@ private:
   void servo_loop();
   void forget_the_state();
   void raise_fault(const std::string & why, bool send_stop);
-  // Sends Stop() and watches 30004 until the arm is at rest. True only when SEEN at rest.
+  // Sends Stop() and watches 30004 until the arm is at rest. True only when Stop() was
+  // accepted AND the arm was then SEEN at rest in two packets that came after the reply.
   bool stop_and_watch(const std::string & because);
   void end_servo_thread();
   void stop_if_commanded(const std::string & because);

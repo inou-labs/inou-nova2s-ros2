@@ -53,6 +53,21 @@ ServoDecision decide_servo(
       "): something else is commanding it"};
   }
 
+  // Nothing sent yet: the step limit below is measured from where the driver started, so the
+  // arm must still be there. Something that moved it meanwhile (the pendant, another
+  // program) would make the first step a longer travel than it looks (Codex, on #3).
+  if (!history.any_sent && !history.parked) {
+    const double drift = largest_difference(measured_deg, history.last_sent_deg);
+    if (drift > limits.start_drift_deg) {
+      char why[200];
+      std::snprintf(
+        why, sizeof(why),
+        "the arm is %.3f deg from where this driver started and has sent nothing since: "
+        "something else moved it", drift);
+      return {ServoAction::kFault, why};
+    }
+  }
+
   // Stopped where the arm was, after the controller asked for it. Sending the parked command
   // would drive the arm back over the distance it took to stop; nothing is sent until the
   // controller asks for something else (a new trajectory starts from the measured state).

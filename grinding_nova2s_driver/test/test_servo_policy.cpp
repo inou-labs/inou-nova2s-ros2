@@ -16,9 +16,10 @@ TEST(ServoPolicy, HoldsAnUnchangedCommand)
 {
   ServoHistory h;
   h.last_sent_deg = {1, 2, 3, 4, 5, 6};
-  EXPECT_EQ(decide_servo({1, 2, 3, 4, 5, 6}, Z, h, 0, 0.04, kLimits).action, ServoAction::kHold);
+  const std::array<double, 6> there{1, 2, 3, 4, 5, 6};
+  EXPECT_EQ(decide_servo({1, 2, 3, 4, 5, 6}, there, h, 0, 0.04, kLimits).action, ServoAction::kHold);
   EXPECT_EQ(
-    decide_servo({1, 2, 3, 4, 5, 6.00005}, Z, h, 0, 0.04, kLimits).action, ServoAction::kHold);
+    decide_servo({1, 2, 3, 4, 5, 6.00005}, there, h, 0, 0.04, kLimits).action, ServoAction::kHold);
 }
 
 TEST(ServoPolicy, HoldsWhenThereIsNoCommand)
@@ -40,6 +41,21 @@ TEST(ServoPolicy, FaultsOnACommandThatIsNotANumberOnceAnythingWasSent)
   parked.parked = true;
   EXPECT_EQ(
     decide_servo({NAN, 0, 0, 0, 0, 0}, Z, parked, 0, 0.04, kLimits).action, ServoAction::kFault);
+}
+
+TEST(ServoPolicy, FaultsWhenTheArmMovedBeforeTheFirstServoJ)
+{
+  ServoHistory h;  // started at zero, nothing sent
+  EXPECT_EQ(
+    decide_servo({0.5, 0, 0, 0, 0, 0}, {30, 0, 0, 0, 0, 0}, h, 0, 0.04, kLimits).action,
+    ServoAction::kFault);
+  // Even while the command is unchanged.
+  EXPECT_EQ(
+    decide_servo({0, 0, 0, 0, 0, 0}, {0, 0.2, 0, 0, 0, 0}, h, 0, 0.04, kLimits).action,
+    ServoAction::kFault);
+  EXPECT_EQ(
+    decide_servo({0.5, 0, 0, 0, 0, 0}, {0.05, 0, 0, 0, 0, 0}, h, 0, 0.04, kLimits).action,
+    ServoAction::kSend);
 }
 
 TEST(ServoPolicy, SendsAStepWithinTheLimit)
@@ -97,6 +113,7 @@ TEST(ServoPolicy, StopsHereWhenTheCommandGoesBackToWhereTheArmIs)
 {
   // A cancel: the controller holds at the measured 3.0 while 4.4 was already queued.
   ServoHistory h;
+  h.any_sent = true;  // queued: the arm trails what was sent
   h.last_sent_deg = {4.4, 0, 0, 0, 0, 0};
   const std::array<double, 6> measured{3.3, 0, 0, 0, 0, 0};
   EXPECT_EQ(
@@ -105,9 +122,11 @@ TEST(ServoPolicy, StopsHereWhenTheCommandGoesBackToWhereTheArmIs)
   EXPECT_EQ(
     decide_servo({5.7, 0, 0, 0, 0, 0}, measured, h, 0, 0.04, kLimits).action, ServoAction::kFault);
   // Not "here": closer to the arm, but further than two periods' travel from it.
-  EXPECT_EQ(
-    decide_servo({0.8, 0, 0, 0, 0, 0}, {3.3, 0, 0, 0, 0, 0}, ServoHistory{{8, 0, 0, 0, 0, 0}},
-      0, 0.04, kLimits).action, ServoAction::kFault);
+  ServoHistory far = h;
+  far.last_sent_deg = {8, 0, 0, 0, 0, 0};
+  auto d = decide_servo({0.8, 0, 0, 0, 0, 0}, {3.3, 0, 0, 0, 0, 0}, far, 0, 0.04, kLimits);
+  EXPECT_EQ(d.action, ServoAction::kFault);
+  EXPECT_NE(d.why.find("would move"), std::string::npos) << d.why;
 }
 
 TEST(ServoPolicy, SendsNothingWhileParkedAndResumesWhenTheCommandLeaves)

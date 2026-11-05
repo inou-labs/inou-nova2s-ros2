@@ -181,6 +181,9 @@ std::string FakeNova2s::answer(const std::string & sentence, bool * reply)
     return "0,{" + std::to_string(mode) + "},RobotMode();";
   }
   if (sentence == "Stop()") {
+    if (knobs.stop_error_id != 0) {
+      return std::to_string(knobs.stop_error_id.load()) + ",{},Stop();";
+    }
     queue_.clear();
     segment_active_ = false;
     qd_.fill(0.0);

@@ -384,7 +384,12 @@ bool Nova2sSystem::stop_and_watch(const std::string & because)
 {
   const auto began = Clock::now();
   auto r = dashboard_.call("Stop()", config_.stop_timeout_ms);
-  if (r.outcome == DashboardLink::Outcome::kAnswered && r.reply.error_id == 0) {
+  const bool accepted =
+    r.outcome == DashboardLink::Outcome::kAnswered && r.reply.error_id == 0;
+  // Only packets that arrived AFTER the reply count: one from before says nothing about
+  // whether Stop() took the queue away (Codex, on #3).
+  const auto answered_at = Clock::now();
+  if (accepted) {
     RCLCPP_WARN(
       logger_, "Stop() accepted after %.0f ms (%s)", r.took_ms, because.c_str());
   } else {
@@ -399,7 +404,7 @@ bool Nova2sSystem::stop_and_watch(const std::string & because)
   }
   // SEEN at rest, twice in a row, or it is not said to have stopped.
   const auto deadline = began + std::chrono::milliseconds(config_.stop_timeout_ms);
-  auto last = Clock::time_point{};
+  auto last = answered_at;
   int at_rest_in_a_row = 0;
   while (Clock::now() < deadline && feedback_.connected()) {
     const int left = static_cast<int>(
@@ -410,9 +415,11 @@ bool Nova2sSystem::stop_and_watch(const std::string & because)
     at_rest_in_a_row = at_rest(s->feedback, config_.at_rest_below_deg_s) ? at_rest_in_a_row + 1 : 0;
     if (at_rest_in_a_row >= 2) {
       RCLCPP_WARN(
-        logger_, "The arm is at rest, seen on 30004 %.0f ms after Stop()",
-        std::chrono::duration<double, std::milli>(Clock::now() - began).count());
-      return true;
+        logger_, "The arm is at rest, seen on 30004 %.0f ms after Stop()%s",
+        std::chrono::duration<double, std::milli>(Clock::now() - began).count(),
+        accepted ? "" : ", but Stop() was not accepted: what was queued may still run");
+      // At rest without an accepted Stop() is not a stop: the queue may still hold motion.
+      return accepted;
     }
   }
   RCLCPP_ERROR(

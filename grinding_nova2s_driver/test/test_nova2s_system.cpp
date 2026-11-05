@@ -324,6 +324,19 @@ TEST_F(Nova2sSystemTest, ACancelHoldingFurtherBehindStopsTheArmWithoutAnErrorAnd
   EXPECT_EQ(fake.count("Stop"), 1u);
 }
 
+TEST_F(Nova2sSystemTest, ACancelWhoseStopIsRefusedIsAnError)
+{
+  fake.knobs.feedback_lag_ms = 80;
+  fake.knobs.stop_error_id = -1;
+  ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
+  ASSERT_TRUE(activate());
+  ASSERT_EQ(run(200ms, ramp), return_type::OK) << hw->fault();
+  const double held_deg = state_of("joint1/position") * 180.0 / kPi;
+  // The queue runs out and the arm comes to rest anyway; that is not the stop that was asked.
+  EXPECT_EQ(run(1500ms, [&](double) {return held_deg;}), return_type::ERROR);
+  EXPECT_NE(hw->fault().find("not seen at rest"), std::string::npos) << hw->fault();
+}
+
 TEST_F(Nova2sSystemTest, ACommandThatIsNotANumberMidMotionStopsTheArm)
 {
   ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);

@@ -32,6 +32,7 @@ public:
     std::atomic<int> swallow_servoj_after{-1};  // answer this many ServoJ, then run but never answer
     std::atomic<int> servoj_error_id{0};        // answer ServoJ with this ErrorID and do not run it
     std::atomic<int> stop_reply_delay_ms{0};
+    std::atomic<int> stop_error_id{0};          // refuse Stop() with this ErrorID (the queue runs on)
     std::atomic<bool> feedback_paused{false};   // stop sending packets (connection stays open)
     std::atomic<bool> not_tcp_mode{false};      // answer every sentence "Control Mode Is Not Tcp"
     std::atomic<int> robot_type{162};
