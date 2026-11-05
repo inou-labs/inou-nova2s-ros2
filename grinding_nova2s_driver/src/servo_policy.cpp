@@ -1,0 +1,107 @@
+#include "grinding_nova2s_driver/servo_policy.hpp"
+
+#include <cmath>
+#include <cstdio>
+
+namespace grinding_nova2s_driver
+{
+
+namespace
+{
+double largest_difference(const std::array<double, 6> & a, const std::array<double, 6> & b)
+{
+  double largest = 0.0;
+  for (std::size_t i = 0; i < 6; ++i) {largest = std::fmax(largest, std::fabs(a[i] - b[i]));}
+  return largest;
+}
+}  // namespace
+
+double servo_t_s(double since_previous_s, const ServoLimits & limits)
+{
+  return std::fmin(std::fmax(since_previous_s, limits.period_s), 2.0 * limits.period_s);
+}
+
+double here_within_deg(const ServoLimits & limits)
+{
+  return 2.0 * limits.period_s * limits.max_joint_velocity_deg_s;
+}
+
+ServoDecision decide_servo(
+  const std::array<double, 6> & command_deg, const std::array<double, 6> & measured_deg,
+  const ServoHistory & history, std::uint64_t current_command_id, double since_previous_s,
+  const ServoLimits & limits)
+{
+  // No command yet (a controller that is not running leaves NaN): nothing to follow.
+  for (double c : command_deg) {
+    if (!std::isfinite(c)) {return {ServoAction::kHold, "no command"};}
+  }
+
+  // Stopped where the arm was, after the controller asked for it. Sending the parked command
+  // would drive the arm back over the distance it took to stop; nothing is sent until the
+  // controller asks for something else (a new trajectory starts from the measured state).
+  if (history.parked) {
+    if (largest_difference(command_deg, history.parked_command_deg) < limits.hold_epsilon_deg) {
+      return {ServoAction::kHold, "parked"};
+    }
+    return {ServoAction::kResume, "the command left the parked one"};
+  }
+
+  double largest_step_deg = 0.0;
+  std::size_t largest_axis = 0;
+  for (std::size_t i = 0; i < 6; ++i) {
+    double step = std::fabs(command_deg[i] - history.last_sent_deg[i]);
+    if (step > largest_step_deg) {
+      largest_step_deg = step;
+      largest_axis = i;
+    }
+  }
+  // Nothing changed: send nothing. Streaming an unchanged target would keep the controller
+  // RUNNING for ever, and the pendant and every other command with it.
+  if (largest_step_deg < limits.hold_epsilon_deg) {return {ServoAction::kHold, "unchanged"};}
+
+  // REFUSED, NOT CLAMPED. A clamped step makes the arm quietly fall behind the trajectory
+  // the controller believes it is following.
+  const double t_s = servo_t_s(since_previous_s, limits);
+  const double allowed_deg = limits.max_joint_velocity_deg_s * t_s;
+  if (largest_step_deg > allowed_deg) {
+    // Except a step BACK TO WHERE THE ARM IS. joint_trajectory_controller holds at the
+    // measured state when a goal is cancelled (and starts a preempting goal there), which is
+    // behind what was queued. Sending it would reverse the arm at up to the queue's lead per
+    // period; Stop() is what was meant.
+    const double from_arm = largest_difference(command_deg, measured_deg);
+    if (from_arm <= here_within_deg(limits) &&
+      from_arm < largest_difference(command_deg, history.last_sent_deg))
+    {
+      return {ServoAction::kStopHere, "the controller asked to hold where the arm is"};
+    }
+    char why[256];
+    std::snprintf(
+      why, sizeof(why),
+      "J%zu would move %.4f deg in one %.0f ms ServoJ, more than %.4f deg "
+      "(max_joint_velocity_deg_s %.3f x t)",
+      largest_axis + 1, largest_step_deg, t_s * 1000.0, allowed_deg,
+      limits.max_joint_velocity_deg_s);
+    return {ServoAction::kFault, why};
+  }
+
+  if (history.any_sent) {
+    if (current_command_id > history.last_sent_id) {
+      return {ServoAction::kFault,
+        "the controller is running queue id " + std::to_string(current_command_id) +
+        ", later than any ServoJ this driver sent (" + std::to_string(history.last_sent_id) +
+        "): something else is commanding it"};
+    }
+    // The one running is current_command_id; everything after it is queued, not started.
+    // Before the first of ours starts, the controller still names whatever it ran last.
+    const std::uint64_t not_started = current_command_id < history.first_sent_id ?
+      history.last_sent_id - history.first_sent_id + 1 :
+      history.last_sent_id - current_command_id;
+    if (not_started >= limits.max_queued) {
+      return {ServoAction::kWaitForQueue,
+        std::to_string(not_started) + " ServoJ sent and not started"};
+    }
+  }
+  return {ServoAction::kSend, "", t_s};
+}
+
+}  // namespace grinding_nova2s_driver

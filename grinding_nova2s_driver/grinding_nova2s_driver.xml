@@ -1,0 +1,10 @@
+<library path="grinding_nova2s_driver">
+  <class name="grinding_nova2s_driver/Nova2sSystem"
+         type="grinding_nova2s_driver::Nova2sSystem"
+         base_class_type="hardware_interface::SystemInterface">
+    <description>
+      The real Dobot Nova 2s: ServoJ on 29999, state from the 30004 feedback. Never sends
+      EnableRobot, ClearError or RequestControl.
+    </description>
+  </class>
+</library>
