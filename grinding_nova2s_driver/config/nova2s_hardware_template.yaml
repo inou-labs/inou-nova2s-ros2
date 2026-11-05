@@ -71,10 +71,16 @@ hardware:
 #   URDF joint = direction x controller axis.
 # PROPOSAL: the same order and sign. Dobot's own ROS 2 driver sends the URDF's joint1..6 to
 # J1..J6 unchanged, but nobody has checked it on this arm yet.
+#
+# min_deg / max_deg: the travel a command may ask for, in degrees in the URDF's sense (only
+# read when commanding). A target outside it stops the arm, however slowly it is approached;
+# an arm outside it is not activated. PROPOSAL: the limits in Dobot's URDF (joint1/5/6
+# +-360, joint2/3 +-150, joint4 +-152), not checked against the datasheet. Narrow them to
+# what the cell allows (cables, the mortar, the table): limits_checked_by signs for them.
 joints:
-  joint1: {controller_axis: 1, direction: 1}
-  joint2: {controller_axis: 2, direction: 1}
-  joint3: {controller_axis: 3, direction: 1}
-  joint4: {controller_axis: 4, direction: 1}
-  joint5: {controller_axis: 5, direction: 1}
-  joint6: {controller_axis: 6, direction: 1}
+  joint1: {controller_axis: 1, direction: 1, min_deg: -360, max_deg: 360}
+  joint2: {controller_axis: 2, direction: 1, min_deg: -150, max_deg: 150}
+  joint3: {controller_axis: 3, direction: 1, min_deg: -150, max_deg: 150}
+  joint4: {controller_axis: 4, direction: 1, min_deg: -152, max_deg: 152}
+  joint5: {controller_axis: 5, direction: 1, min_deg: -360, max_deg: 360}
+  joint6: {controller_axis: 6, direction: 1, min_deg: -360, max_deg: 360}

@@ -18,6 +18,10 @@ struct ServoLimits
   // Before the first ServoJ (after activation or a resume) the arm must still be within this
   // of where the driver started from: the step limit is measured from there.
   double start_drift_deg = 0.1;
+  // The travel each CONTROLLER axis may be commanded to, in degrees. A target outside it is a
+  // fault, however slowly it was approached.
+  std::array<double, 6> min_deg{-720, -720, -720, -720, -720, -720};
+  std::array<double, 6> max_deg{720, 720, 720, 720, 720, 720};
 };
 
 enum class ServoAction

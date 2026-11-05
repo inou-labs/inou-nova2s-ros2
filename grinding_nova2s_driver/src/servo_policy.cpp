@@ -91,6 +91,17 @@ ServoDecision decide_servo(
   // RUNNING for ever, and the pendant and every other command with it.
   if (largest_step_deg < limits.hold_epsilon_deg) {return {ServoAction::kHold, "unchanged"};}
 
+  // Outside the travel: refused whatever the step (a slow ramp passes every step check).
+  for (std::size_t i = 0; i < 6; ++i) {
+    if (command_deg[i] < limits.min_deg[i] || command_deg[i] > limits.max_deg[i]) {
+      char why[200];
+      std::snprintf(
+        why, sizeof(why), "J%zu was commanded to %.4f deg, outside its travel [%.3f, %.3f]",
+        i + 1, command_deg[i], limits.min_deg[i], limits.max_deg[i]);
+      return {ServoAction::kFault, why};
+    }
+  }
+
   // REFUSED, NOT CLAMPED. A clamped step makes the arm quietly fall behind the trajectory
   // the controller believes it is following.
   const double t_s = servo_t_s(since_previous_s, limits);

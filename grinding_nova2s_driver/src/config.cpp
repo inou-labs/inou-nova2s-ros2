@@ -151,6 +151,14 @@ std::optional<DriverConfig> parse_config(
       return refuse(j.where + "controller_axis " + std::to_string(*axis) + " is used twice");
     }
     c.joints[i] = JointMap{static_cast<std::size_t>(*axis - 1), static_cast<double>(*direction)};
+    if (!c.read_only) {
+      auto low = j.number("min_deg", -720.0, 720.0);
+      auto high = j.number("max_deg", -720.0, 720.0);
+      if (!j.problem.empty()) {return refuse(j.problem);}
+      if (!(*low < *high)) {return refuse(j.where + "min_deg must be below max_deg");}
+      c.joints[i].min_deg = *low;
+      c.joints[i].max_deg = *high;
+    }
 
     if (c.read_only) {
       // Read only offers nothing to command, and ros2_control insists that what the

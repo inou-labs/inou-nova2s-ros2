@@ -34,6 +34,19 @@ TEST(Config, HasNoDefaultForWhatTheVendorDoesNotPublish)
   }
 }
 
+TEST(Config, CommandingNeedsEachJointsTravel)
+{
+  auto info = description(commanding_params(1, 2));
+  info.joints[3].parameters.erase("max_deg");
+  std::string why;
+  EXPECT_FALSE(parse_config(info, &why));
+  EXPECT_NE(why.find("max_deg"), std::string::npos) << why;
+  info = description(commanding_params(1, 2));
+  info.joints[0].parameters["min_deg"] = "200";
+  EXPECT_FALSE(parse_config(info, &why));
+  EXPECT_NE(why.find("below"), std::string::npos) << why;
+}
+
 TEST(Config, RefusesAPlaceholder)
 {
   auto params = commanding_params(1, 2);

@@ -337,6 +337,33 @@ TEST_F(Nova2sSystemTest, ACancelWhoseStopIsRefusedIsAnError)
   EXPECT_NE(hw->fault().find("not seen at rest"), std::string::npos) << hw->fault();
 }
 
+TEST_F(Nova2sSystemTest, ASlowRampPastTheTravelStopsTheArmAtTheEdge)
+{
+  // joint1 is [-150, 150] in the URDF's sense; mapped with direction -1 onto J1, the
+  // controller axis may go to -150 at most. The ramp is slow: every step is within the limit.
+  fake.set_q_deg({-148, 0, 0, 0, 0, 0});
+  ASSERT_EQ(
+    init(commanding_params(dp(), fp()), {1, 2, 3, 4, 5, 6}, {-1, 1, 1, 1, 1, 1}),
+    CallbackReturn::SUCCESS);
+  ASSERT_TRUE(activate());
+  EXPECT_EQ(run(800ms, [](double t) {return 148.0 + 10.0 * t;}), return_type::ERROR);
+  EXPECT_NE(hw->fault().find("outside its travel"), std::string::npos) << hw->fault();
+  std::this_thread::sleep_for(100ms);
+  EXPECT_GE(fake.q_deg()[0], -150.0 - 1e-6);
+  for (const auto & s : fake.sentences()) {
+    if (s.rfind("ServoJ(", 0) != 0) {continue;}
+    EXPECT_GE(std::stod(s.substr(7)), -150.0 - 1e-6) << s;
+  }
+}
+
+TEST_F(Nova2sSystemTest, RefusesToActivateAnArmOutsideItsTravel)
+{
+  fake.set_q_deg({0, 0, 0, 151, 0, 0});
+  ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
+  ASSERT_EQ(hw->on_configure(state), CallbackReturn::SUCCESS);
+  EXPECT_EQ(hw->on_activate(state), CallbackReturn::FAILURE);
+}
+
 TEST_F(Nova2sSystemTest, ACommandThatIsNotANumberMidMotionStopsTheArm)
 {
   ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);

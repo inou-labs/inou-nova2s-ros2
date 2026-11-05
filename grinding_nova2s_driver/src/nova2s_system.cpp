@@ -198,6 +198,16 @@ CallbackReturn Nova2sSystem::on_activate(const rclcpp_lifecycle::State &)
       f.running_status);
     return CallbackReturn::FAILURE;
   }
+  for (std::size_t i = 0; i < 6; ++i) {
+    const double at_deg = position_states_rad_[i] * 180.0 / kPi;
+    const auto & m = config_.joints[i];
+    if (at_deg < m.min_deg || at_deg > m.max_deg) {
+      RCLCPP_ERROR(
+        logger_, "Not activating: %s is at %.3f deg, outside its travel [%.3f, %.3f]",
+        info_.joints[i].name.c_str(), at_deg, m.min_deg, m.max_deg);
+      return CallbackReturn::FAILURE;
+    }
+  }
   if (!dashboard_.connected() || dashboard_.poisoned()) {
     RCLCPP_ERROR(logger_, "Not activating: the command port is not usable; configure again");
     return CallbackReturn::FAILURE;
@@ -395,12 +405,14 @@ bool Nova2sSystem::stop_and_watch(const std::string & because)
   } else {
     RCLCPP_ERROR(
       logger_, "Stop() was not accepted (%s): %s%s%s. Only the emergency stop and what is "
-      "already queued (at most %llu ServoJ of %d ms) bound the arm now.",
+      "already queued (at most %llu ServoJ of up to %d ms each, if the controller's queue "
+      "works as assumed) bound the arm now.",
       because.c_str(), outcome_name(r.outcome).c_str(),
       r.outcome == DashboardLink::Outcome::kAnswered ? ", " : "",
       r.outcome == DashboardLink::Outcome::kAnswered ?
       explain_error_id(r.reply.error_id).c_str() : "",
-      static_cast<unsigned long long>(config_.max_queued_servo + 1), config_.servo_period_ms);
+      static_cast<unsigned long long>(config_.max_queued_servo + 1),
+      2 * config_.servo_period_ms);
   }
   // SEEN at rest, twice in a row, or it is not said to have stopped.
   const auto deadline = began + std::chrono::milliseconds(config_.stop_timeout_ms);
@@ -432,9 +444,15 @@ bool Nova2sSystem::stop_and_watch(const std::string & because)
 void Nova2sSystem::servo_loop()
 {
   const auto period = std::chrono::milliseconds(config_.servo_period_ms);
-  const ServoLimits limits{
-    config_.servo_period_ms / 1000.0, config_.max_joint_velocity_deg_s,
-    config_.max_queued_servo, 1e-4};
+  ServoLimits limits;
+  limits.period_s = config_.servo_period_ms / 1000.0;
+  limits.max_joint_velocity_deg_s = config_.max_joint_velocity_deg_s;
+  limits.max_queued = config_.max_queued_servo;
+  // The travel, from the URDF's sense into the controller's: controller = direction x URDF.
+  for (const auto & m : config_.joints) {
+    limits.min_deg[m.controller_axis] = m.direction > 0 ? m.min_deg : -m.max_deg;
+    limits.max_deg[m.controller_axis] = m.direction > 0 ? m.max_deg : -m.min_deg;
+  }
   auto next = Clock::now();
   auto previous_send = Clock::now();  // or the activation, or the resume
   auto since_previous_s = [&] {

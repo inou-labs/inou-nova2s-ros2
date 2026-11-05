@@ -58,6 +58,21 @@ TEST(ServoPolicy, FaultsWhenTheArmMovedBeforeTheFirstServoJ)
     ServoAction::kSend);
 }
 
+TEST(ServoPolicy, RefusesATargetOutsideTheTravelHoweverSlowly)
+{
+  ServoLimits bounded = kLimits;
+  bounded.max_deg[1] = 10.0;
+  ServoHistory h;
+  h.any_sent = true;
+  h.last_sent_deg = {0, 9.99, 0, 0, 0, 0};
+  const std::array<double, 6> there{0, 9.99, 0, 0, 0, 0};
+  auto d = decide_servo({0, 10.01, 0, 0, 0, 0}, there, h, 0, 0.04, bounded);
+  EXPECT_EQ(d.action, ServoAction::kFault);
+  EXPECT_NE(d.why.find("J2"), std::string::npos) << d.why;
+  EXPECT_EQ(
+    decide_servo({0, 10.0, 0, 0, 0, 0}, there, h, 0, 0.04, bounded).action, ServoAction::kSend);
+}
+
 TEST(ServoPolicy, SendsAStepWithinTheLimit)
 {
   ServoHistory h;
