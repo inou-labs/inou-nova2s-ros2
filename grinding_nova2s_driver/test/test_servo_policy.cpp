@@ -28,6 +28,20 @@ TEST(ServoPolicy, HoldsWhenThereIsNoCommand)
     decide_servo({NAN, 0, 0, 0, 0, 0}, Z, h, 0, 0.04, kLimits).action, ServoAction::kHold);
 }
 
+TEST(ServoPolicy, FaultsOnACommandThatIsNotANumberOnceAnythingWasSent)
+{
+  ServoHistory h;
+  h.any_sent = true;
+  h.first_sent_id = h.last_sent_id = 100;
+  EXPECT_EQ(
+    decide_servo({0, INFINITY, 0, 0, 0, 0}, Z, h, 100, 0.04, kLimits).action,
+    ServoAction::kFault);
+  ServoHistory parked;
+  parked.parked = true;
+  EXPECT_EQ(
+    decide_servo({NAN, 0, 0, 0, 0, 0}, Z, parked, 0, 0.04, kLimits).action, ServoAction::kFault);
+}
+
 TEST(ServoPolicy, SendsAStepWithinTheLimit)
 {
   ServoHistory h;

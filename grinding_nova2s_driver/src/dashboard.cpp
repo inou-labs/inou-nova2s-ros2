@@ -101,11 +101,16 @@ std::optional<Reply> parse_reply(const std::string & raw, std::string * why)
 
   std::string head = trim(text.substr(0, open));
   if (!head.empty() && head.back() == ',') {head.pop_back();}
-  static const std::regex integer("^-?[0-9]+$");
-  if (!std::regex_match(head, integer)) {return refuse("ErrorID is not an integer");}
+  // Checked: an ErrorID too large for an int is unreadable, not an exception in the servo
+  // thread (Codex, on #3).
+  int error_id = 0;
+  auto parsed = std::from_chars(head.data(), head.data() + head.size(), error_id);
+  if (head.empty() || parsed.ec != std::errc() || parsed.ptr != head.data() + head.size()) {
+    return refuse("ErrorID is not an integer");
+  }
 
   Reply reply;
-  reply.error_id = std::stoi(head);
+  reply.error_id = error_id;
   reply.values = split_commas(text.substr(open + 1, close - open - 1));
   std::string echo = trim(text.substr(close + 1));
   if (!echo.empty() && echo.front() == ',') {echo = trim(echo.substr(1));}
@@ -156,9 +161,13 @@ std::string servoj_command(
 std::optional<unsigned long long> queue_id_of(const Reply & reply)
 {
   if (reply.values.size() != 1) {return std::nullopt;}
-  static const std::regex digits("^[0-9]+$");
-  if (!std::regex_match(reply.values[0], digits)) {return std::nullopt;}
-  return std::stoull(reply.values[0]);
+  const std::string & text = reply.values[0];
+  unsigned long long id = 0;
+  auto parsed = std::from_chars(text.data(), text.data() + text.size(), id);
+  if (text.empty() || parsed.ec != std::errc() || parsed.ptr != text.data() + text.size()) {
+    return std::nullopt;  // not digits, or too large: no queue id
+  }
+  return id;
 }
 
 std::string explain_refusal(const std::string & said)

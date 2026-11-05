@@ -315,6 +315,18 @@ TEST_F(Nova2sSystemTest, ACancelHoldingFurtherBehindStopsTheArmWithoutAnErrorAnd
   EXPECT_EQ(fake.count("Stop"), 1u);
 }
 
+TEST_F(Nova2sSystemTest, ACommandThatIsNotANumberMidMotionStopsTheArm)
+{
+  ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
+  ASSERT_TRUE(activate());
+  ASSERT_EQ(run(150ms, ramp), return_type::OK) << hw->fault();
+  EXPECT_EQ(run(300ms, [](double) {return NAN;}), return_type::ERROR);
+  EXPECT_NE(hw->fault().find("not a number"), std::string::npos) << hw->fault();
+  std::this_thread::sleep_for(100ms);
+  EXPECT_EQ(fake.count("Stop"), 1u);
+  EXPECT_FALSE(fake.running());
+}
+
 TEST_F(Nova2sSystemTest, DeactivatingMidMotionStopsTheArmAndSeesItAtRest)
 {
   ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);

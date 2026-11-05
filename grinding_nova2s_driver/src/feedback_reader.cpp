@@ -69,6 +69,15 @@ void FeedbackReader::run()
       return;
     }
     buffer.insert(buffer.end(), chunk, chunk + n);
+    // DRAIN what is already waiting before believing anything. After this thread was late
+    // (scheduling, a busy machine) the socket holds a backlog, and its oldest packets would
+    // otherwise be stamped "now" and read as the arm's present state (Codex, on #3).
+    while (true) {
+      std::size_t more = 0;
+      auto drained = socket_.receive(chunk, sizeof(chunk), &more, 0);
+      if (drained != TcpSocket::Io::kOk) {break;}
+      buffer.insert(buffer.end(), chunk, chunk + more);
+    }
     // Keep only the newest whole packet; anything older is history.
     std::optional<Feedback> newest;
     std::string why;

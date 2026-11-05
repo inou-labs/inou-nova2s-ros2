@@ -57,6 +57,18 @@ TEST(Reply, MatchesTheEchoNumericallyAndByName)
   EXPECT_FALSE(answers(*stop, sent));
 }
 
+TEST(Reply, NumbersTooLargeAreUnreadableNotAnException)
+{
+  std::string why;
+  EXPECT_FALSE(parse_reply("99999999999999999999,{},Stop();", &why));
+  auto r = parse_reply("0,{99999999999999999999999},ServoJ(1,2,3,4,5,6);", &why);
+  ASSERT_TRUE(r) << why;
+  EXPECT_FALSE(queue_id_of(*r));
+  r = parse_reply("0,{-3},ServoJ(1,2,3,4,5,6);", &why);
+  ASSERT_TRUE(r) << why;
+  EXPECT_FALSE(queue_id_of(*r));
+}
+
 TEST(Reply, ExplainsTheTwoSentencesItKnows)
 {
   EXPECT_NE(

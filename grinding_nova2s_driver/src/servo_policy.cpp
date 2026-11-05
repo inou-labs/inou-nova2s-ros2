@@ -31,9 +31,16 @@ ServoDecision decide_servo(
   const ServoHistory & history, std::uint64_t current_command_id, double since_previous_s,
   const ServoLimits & limits)
 {
-  // No command yet (a controller that is not running leaves NaN): nothing to follow.
+  // No command yet (a controller that is not running leaves NaN): nothing to follow. Once
+  // anything has been sent, a command that is not a number is a fault: holding would let the
+  // queued motion run on with nobody saying so (Codex, on #3).
   for (double c : command_deg) {
-    if (!std::isfinite(c)) {return {ServoAction::kHold, "no command"};}
+    if (!std::isfinite(c)) {
+      if (history.any_sent || history.parked) {
+        return {ServoAction::kFault, "the controller commanded a joint position that is not a number"};
+      }
+      return {ServoAction::kHold, "no command"};
+    }
   }
 
   // Stopped where the arm was, after the controller asked for it. Sending the parked command
