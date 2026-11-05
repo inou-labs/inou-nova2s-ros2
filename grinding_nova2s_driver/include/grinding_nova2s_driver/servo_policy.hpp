@@ -38,10 +38,17 @@ struct ServoDecision
 {
   ServoAction action = ServoAction::kHold;
   std::string why;
-  double t_s = 0.0;  // with kSend: the ServoJ's t
+  double t_s = 0.0;  // with kSend: the ServoJ's t, exactly as it is written (whole ms)
+  // With kSend: the angles exactly as they are written (4 decimals). The checks are made on
+  // THESE, not on the doubles the controller asked for (Codex, on #3).
+  std::array<double, 6> command_deg{};
 };
 
-// A ServoJ's t: the time since the previous one, at least T and at most 2T. A tick that runs
+// The value as servoj_command writes it: angles to 4 decimals.
+double as_sent_deg(double deg);
+
+// A ServoJ's t: the time since the previous one, at least T and at most 2T, rounded UP to
+// the whole millisecond it is written as (rounding down would raise the speed). A tick that runs
 // late (a slow reply, a busy machine) carries a longer step, and a longer t keeps that step at
 // the same speed instead of driving the arm faster than the limit to catch up.
 double servo_t_s(double since_previous_s, const ServoLimits & limits);

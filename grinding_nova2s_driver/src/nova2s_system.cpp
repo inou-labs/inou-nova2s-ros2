@@ -520,6 +520,7 @@ void Nova2sSystem::servo_loop()
       continue;
     }
 
+    command = decision.command_deg;  // as written, so the next step is judged from it
     const std::string sentence = servoj_command(
       command, decision.t_s, config_.servo_aheadtime, config_.servo_gain);
     previous_send = Clock::now();

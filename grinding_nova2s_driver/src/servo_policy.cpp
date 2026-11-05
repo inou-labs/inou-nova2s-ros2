@@ -16,9 +16,13 @@ double largest_difference(const std::array<double, 6> & a, const std::array<doub
 }
 }  // namespace
 
+double as_sent_deg(double deg) {return std::round(deg * 1e4) / 1e4;}
+
 double servo_t_s(double since_previous_s, const ServoLimits & limits)
 {
-  return std::fmin(std::fmax(since_previous_s, limits.period_s), 2.0 * limits.period_s);
+  const double t = std::fmin(std::fmax(since_previous_s, limits.period_s), 2.0 * limits.period_s);
+  // 1e-9 so a t that is already a whole millisecond is not pushed to the next one.
+  return std::ceil(t * 1000.0 - 1e-9) / 1000.0;
 }
 
 double here_within_deg(const ServoLimits & limits)
@@ -27,10 +31,13 @@ double here_within_deg(const ServoLimits & limits)
 }
 
 ServoDecision decide_servo(
-  const std::array<double, 6> & command_deg, const std::array<double, 6> & measured_deg,
+  const std::array<double, 6> & asked_deg, const std::array<double, 6> & measured_deg,
   const ServoHistory & history, std::uint64_t current_command_id, double since_previous_s,
   const ServoLimits & limits)
 {
+  // Every check below is on what will be WRITTEN, not on what was asked.
+  std::array<double, 6> command_deg;
+  for (std::size_t i = 0; i < 6; ++i) {command_deg[i] = as_sent_deg(asked_deg[i]);}
   // No command yet (a controller that is not running leaves NaN): nothing to follow. Once
   // anything has been sent, a command that is not a number is a fault: holding would let the
   // queued motion run on with nobody saying so (Codex, on #3).
@@ -138,7 +145,7 @@ ServoDecision decide_servo(
         std::to_string(not_started) + " ServoJ sent and not started"};
     }
   }
-  return {ServoAction::kSend, "", t_s};
+  return {ServoAction::kSend, "", t_s, command_deg};
 }
 
 }  // namespace grinding_nova2s_driver

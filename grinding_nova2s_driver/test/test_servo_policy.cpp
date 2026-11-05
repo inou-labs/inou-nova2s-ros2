@@ -73,6 +73,28 @@ TEST(ServoPolicy, RefusesATargetOutsideTheTravelHoweverSlowly)
     decide_servo({0, 10.0, 0, 0, 0, 0}, there, h, 0, 0.04, bounded).action, ServoAction::kSend);
 }
 
+TEST(ServoPolicy, JudgesWhatIsWrittenNotWhatWasAsked)
+{
+  // t is written in whole ms and rounded UP: 8.49 ms is written 0.009, never 0.008.
+  ServoLimits fast = kLimits;
+  fast.period_s = 0.008;
+  fast.max_joint_velocity_deg_s = 180.0;
+  EXPECT_DOUBLE_EQ(servo_t_s(0.00849, fast), 0.009);
+  EXPECT_DOUBLE_EQ(servo_t_s(0.008, fast), 0.008);
+  ServoHistory h;
+  auto d = decide_servo({1.52, 0, 0, 0, 0, 0}, Z, h, 0, 0.00849, fast);
+  EXPECT_EQ(d.action, ServoAction::kSend);
+  EXPECT_LE(1.52 / d.t_s, 180.0);
+  // An angle that rounds past the travel when written is refused.
+  ServoLimits bounded = kLimits;
+  bounded.max_deg[0] = 0.99995;
+  EXPECT_EQ(
+    decide_servo({0.99995, 0, 0, 0, 0, 0}, Z, h, 0, 0.04, bounded).action, ServoAction::kFault);
+  d = decide_servo({0.99994, 0, 0, 0, 0, 0}, Z, h, 0, 0.04, bounded);
+  EXPECT_EQ(d.action, ServoAction::kSend);
+  EXPECT_DOUBLE_EQ(d.command_deg[0], 0.9999);
+}
+
 TEST(ServoPolicy, SendsAStepWithinTheLimit)
 {
   ServoHistory h;
