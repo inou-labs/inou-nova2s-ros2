@@ -83,6 +83,9 @@ private:
   std::atomic<bool> sent_since_activation_{false};  // a ServoJ went out (answered or not)
   std::atomic<bool> stop_wanted_{false};            // the fault asks for Stop()
   std::atomic<bool> fault_handled_{false};          // the stop owed has been dealt with
+  // A Stop() that was refused, or after which the arm was not seen at rest. Latched: the
+  // hardware is not activated again until it is configured again (Codex, on #3).
+  std::atomic<bool> stop_unconfirmed_{false};
 
   mutable std::mutex mutex_;
   // The servo thread waits on it between ticks and a fault wakes it. Per instance, with

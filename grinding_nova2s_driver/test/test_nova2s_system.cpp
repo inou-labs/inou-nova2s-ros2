@@ -364,6 +364,33 @@ TEST_F(Nova2sSystemTest, RefusesToActivateAnArmOutsideItsTravel)
   EXPECT_EQ(hw->on_activate(state), CallbackReturn::FAILURE);
 }
 
+TEST_F(Nova2sSystemTest, ACommandQueuedBetweenTwoOfOursIsSeen)
+{
+  ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
+  ASSERT_TRUE(activate());
+  ASSERT_EQ(run(100ms, ramp), return_type::OK) << hw->fault();
+  // Queued behind ours while the driver keeps streaming: the next id of ours skips one.
+  fake.move_by_itself(fake.q_deg(), 0.01);
+  EXPECT_EQ(run(300ms, ramp), return_type::ERROR);
+  EXPECT_NE(hw->fault().find("something else"), std::string::npos) << hw->fault();
+}
+
+TEST_F(Nova2sSystemTest, AStopNotConfirmedIsNotForgottenUntilConfiguredAgain)
+{
+  ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
+  ASSERT_TRUE(activate());
+  ASSERT_EQ(run(150ms, ramp), return_type::OK) << hw->fault();
+  fake.knobs.stop_error_id = -1;
+  EXPECT_EQ(hw->on_deactivate(state), CallbackReturn::SUCCESS);
+  EXPECT_EQ(fake.count("Stop"), 1u);
+  std::this_thread::sleep_for(300ms);  // the queue runs out; the arm is at rest anyway
+  EXPECT_EQ(hw->on_activate(state), CallbackReturn::FAILURE);
+  fake.knobs.stop_error_id = 0;
+  ASSERT_EQ(hw->on_cleanup(state), CallbackReturn::SUCCESS);
+  ASSERT_EQ(hw->on_configure(state), CallbackReturn::SUCCESS);
+  EXPECT_EQ(hw->on_activate(state), CallbackReturn::SUCCESS);
+}
+
 TEST_F(Nova2sSystemTest, ACommandThatIsNotANumberMidMotionStopsTheArm)
 {
   ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);

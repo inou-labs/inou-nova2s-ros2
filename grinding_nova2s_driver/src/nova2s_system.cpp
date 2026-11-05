@@ -92,6 +92,11 @@ CallbackReturn Nova2sSystem::on_configure(const rclcpp_lifecycle::State &)
     std::lock_guard<std::mutex> lock(mutex_);
     fault_.clear();
   }
+  if (stop_unconfirmed_.exchange(false)) {
+    RCLCPP_WARN(
+      logger_, "Configuring again after a stop that was not confirmed: whoever does this has "
+      "looked at the arm");
+  }
   faulted_ = false;
   std::string why;
   if (!feedback_.start(
@@ -176,6 +181,12 @@ CallbackReturn Nova2sSystem::on_activate(const rclcpp_lifecycle::State &)
     active_ = true;
     RCLCPP_INFO(logger_, "Active, READ ONLY");
     return CallbackReturn::SUCCESS;
+  }
+  if (stop_unconfirmed_) {
+    RCLCPP_ERROR(
+      logger_, "Not activating: the last Stop() was not confirmed. Look at the arm, then clean "
+      "up and configure the hardware again.");
+    return CallbackReturn::FAILURE;
   }
 
   // Power, alarms and control mode are a person's to change. This driver only refuses.
@@ -424,9 +435,11 @@ bool Nova2sSystem::stop_and_watch(const std::string & because)
         std::chrono::duration<double, std::milli>(Clock::now() - began).count(),
         accepted ? "" : ", but Stop() was not accepted: what was queued may still run");
       // At rest without an accepted Stop() is not a stop: the queue may still hold motion.
+      if (!accepted) {stop_unconfirmed_ = true;}
       return accepted;
     }
   }
+  stop_unconfirmed_ = true;
   RCLCPP_ERROR(
     logger_, "NOT SEEN AT REST within %d ms of Stop()%s. Whether the arm has stopped is unknown.",
     config_.stop_timeout_ms,
@@ -535,6 +548,16 @@ void Nova2sSystem::servo_loop()
           sent_since_activation_ = true;
           if (!id) {
             raise_fault("ServoJ's reply carries no queue id: \"" + r.said + "\"", true);
+            break;
+          }
+          // Consecutive, or something else was queued between two of ours: its motion moved
+          // the place this step was judged from (Codex, on #3). ASSUMED: the controller
+          // numbers every queued command by one; the bench checks it (design §7).
+          if (history_.any_sent && *id != history_.last_sent_id + 1) {
+            raise_fault(
+              "the controller numbered this ServoJ " + std::to_string(*id) + " after " +
+              std::to_string(history_.last_sent_id) +
+              ": something else was queued between them", true);
             break;
           }
           if (!history_.any_sent) {history_.first_sent_id = *id;}
