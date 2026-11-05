@@ -20,13 +20,6 @@ constexpr double kPi = 3.14159265358979323846;
 double deg_to_rad(double deg) {return deg * kPi / 180.0;}
 double rad_to_deg(double rad) {return rad * 180.0 / kPi;}
 
-// One per process is enough: the servo thread waits on it between ticks and a fault wakes it.
-std::condition_variable & wake()
-{
-  static std::condition_variable cv;
-  return cv;
-}
-
 bool at_rest(const Feedback & f, double below_deg_s)
 {
   if (f.running_status != 0) {return false;}
@@ -373,13 +366,13 @@ void Nova2sSystem::raise_fault(const std::string & why, bool send_stop)
       RCLCPP_ERROR(logger_, "%s%s", why.c_str(), send_stop ? "; stopping the arm" : "");
     }
   }
-  wake().notify_all();
+  wake_.notify_all();
 }
 
 void Nova2sSystem::end_servo_thread()
 {
   servo_running_ = false;
-  wake().notify_all();
+  wake_.notify_all();
   if (servo_thread_.joinable()) {servo_thread_.join();}
 }
 
@@ -461,7 +454,7 @@ void Nova2sSystem::servo_loop()
   while (true) {
     {
       std::unique_lock<std::mutex> lock(mutex_);
-      wake().wait_until(lock, next, [this] {return faulted_.load() || !servo_running_.load();});
+      wake_.wait_until(lock, next, [this] {return faulted_.load() || !servo_running_.load();});
     }
     // A fault first: a stop that is owed is sent even when the thread is being ended.
     if (faulted_) {

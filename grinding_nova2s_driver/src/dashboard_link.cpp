@@ -55,12 +55,14 @@ DashboardLink::Result DashboardLink::call(const std::string & command, int timeo
     return result;
   }
 
-  switch (socket_.send_all(command + "\n", timeout_ms)) {
-    case TcpSocket::Io::kOk: break;
-    case TcpSocket::Io::kTimedOut: return finish(Outcome::kTimedOut);
-    default:
-      result.said = buffer_;
-      return finish(Outcome::kClosed);
+  const auto sent = socket_.send_all(command + "\n", timeout_ms);
+  if (sent != TcpSocket::Io::kOk) {
+    // Perhaps PART of the sentence went out. Anything written after it, Stop() included,
+    // would be glued onto that half line and read as another command; the connection is
+    // closed so nothing is (Codex, on #3).
+    result.said = buffer_;
+    socket_.close();
+    return finish(sent == TcpSocket::Io::kTimedOut ? Outcome::kTimedOut : Outcome::kClosed);
   }
 
   const auto deadline = began + std::chrono::milliseconds(timeout_ms);

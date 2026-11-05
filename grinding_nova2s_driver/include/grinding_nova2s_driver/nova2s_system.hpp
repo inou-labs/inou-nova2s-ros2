@@ -10,6 +10,7 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -84,6 +85,9 @@ private:
   std::atomic<bool> fault_handled_{false};          // the stop owed has been dealt with
 
   mutable std::mutex mutex_;
+  // The servo thread waits on it between ticks and a fault wakes it. Per instance, with
+  // mutex_: two hardware components in one process must not share one (Codex, on #3).
+  std::condition_variable wake_;
   std::array<double, 6> latest_command_deg_{};  // controller order, handed to the servo thread
   std::string fault_;
   ServoHistory history_;  // servo thread only, once it runs
