@@ -194,14 +194,16 @@ JTC はゴールがキャンセルされると、その時の**測った**位置
   - リースは取らない。誰が呼んでよいかは、監督ノードと SROS2 の権限で決める（このパッケージの外）。
 - 安全状態（1420）は、来たバイトをそのまま出す。読み方（低有効の8ビット、全ビット0は読めない）は使う側が決める。
 - 30004 は、腕とダッシュボードが別々につなぐ（2本）。
-- **残存リスク（Codex、#2 の指摘。見送った）**：同じ controller manager にダッシュボードの GPIO を claim する別の
+- **残存リスク（Codex、#2 の1・2巡目で Blocking。2026-12-16 ユーザー決定：残存リスクとし、段階2で塞ぐ）**：同じ controller manager にダッシュボードの GPIO を claim する別の
   コントローラを読み込めば、監督ノードを通らずに電源・解除の要求を書ける。
   - これは、JTC を別のコントローラに差し替えれば腕を動かせる、という前からある経路と同じものである。
   - controller manager のサービス（load・switch）は spawner が使うので、SROS2 でも拒んでいない
     （`inou-robot-studio-ros2` の `security/permissions-default.xml`、2026-12-04）。
   - ダッシュボードのサービス自体は、コントローラの名前を `*_controller` にすれば既存の規則
     （`rq/*_controller/*Request` の拒否）で監督ノードだけが呼べる。
-  - controller manager の口を誰に開くかは、腕の経路と一緒に決める。
+  - 塞ぐのは計画（`inou-robot-studio-ros2` の `docs/ros2-backend-plan.md`）の段階2。controller manager の load・switch を、
+    ros2_control の enclave（spawner）と監督ノードだけに限り、腕の経路とダッシュボードの経路を一緒に塞ぐ。
+    **実機で無人運転する前には必ず塞ぐ。**
 
 ## 5. 設定
 
