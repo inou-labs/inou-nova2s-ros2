@@ -354,6 +354,27 @@ TEST_F(DashboardTest, AFailedProbeOnConfiguringLeavesThePortOutOfStep)
   EXPECT_EQ(fake.count("DI"), 0u);
 }
 
+TEST_F(DashboardTest, StopsWhenTheClearIsNotAnsweredAndTheStreamFallsSilent)
+{
+  // Both lost (Codex, on #2, round 4).
+  fake.raise_alarm();
+  fake.knobs.swallow_clear = true;
+  fake.knobs.silence_after_clear_ms = 0;
+  ASSERT_TRUE(bring_up());
+  EXPECT_EQ(ask(RequestKind::kClearError).result, RequestResult::kNoAnswer);
+  EXPECT_EQ(fake.count("Stop"), 1u);
+}
+
+TEST_F(DashboardTest, AnAlarmThatStaysLeavesThePortOutOfStep)
+{
+  // It may clear later, after the watch (Codex, on #2, round 4).
+  fake.raise_alarm();
+  fake.knobs.clear_leaves_alarm = true;
+  ASSERT_TRUE(bring_up());
+  EXPECT_EQ(ask(RequestKind::kClearError).result, RequestResult::kStillInAlarm);
+  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kPortUnusable);
+}
+
 TEST_F(DashboardTest, AClearNotAnsweredIsNotDone)
 {
   fake.raise_alarm();

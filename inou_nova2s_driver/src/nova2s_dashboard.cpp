@@ -383,8 +383,15 @@ Nova2sDashboard::Outcome Nova2sDashboard::power(
   auto last = Clock::now();
   double seen = kNan;
   while (Clock::now() < deadline) {
-    auto p = feedback_.wait_newer(last, config_.stale_after_ms);
-    if (!p) {return unconfirmed({RequestResult::kNoFeedback, seen, 0});}
+    const int left_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        deadline - Clock::now()).count());
+    auto p = feedback_.wait_newer(last, std::max(1, std::min(left_ms, config_.stale_after_ms)));
+    if (!p) {
+      if (left_ms < config_.stale_after_ms) {break;}  // the window ended, not the stream
+      return unconfirmed({RequestResult::kNoFeedback, seen, 0});
+    }
+    // Only what was seen within power_timeout_ms (Codex, on #2, round 4).
+    if (p->received_at > deadline) {break;}
     last = p->received_at;
     seen = static_cast<double>(p->feedback.robot_mode);
     if (p->feedback.robot_mode == wanted) {return {RequestResult::kDone, seen, 0};}
@@ -462,24 +469,27 @@ Nova2sDashboard::Outcome Nova2sDashboard::clear_error(std::unique_lock<std::mute
   if (watched == Watch::kMovedAndStopSent) {
     return unconfirmed({RequestResult::kMovedAfterClear, mode, 0});
   }
+  if (watched == Watch::kNotSeen || !seen) {
+    // Unwatched after a clear, answered or not: whatever it released may be moving now.
+    // Stopped, once, and said as unknown (Codex, on #2, rounds 3 and 4).
+    auto stop = link_->link.call("Stop()", config_.reply_timeout_ms);
+    RCLCPP_ERROR(
+      logger_, "30004 went quiet after ClearError() (%s); Stop() %s. Look at the arm.",
+      outcome_name(r.outcome).c_str(),
+      stop.outcome == DashboardLink::Outcome::kAnswered && stop.reply.error_id == 0 ?
+      "was accepted" : "was NOT accepted");
+    return unconfirmed({r.outcome == DashboardLink::Outcome::kAnswered ?
+             RequestResult::kNoFeedback : RequestResult::kNoAnswer, mode, 0});
+  }
   if (r.outcome != DashboardLink::Outcome::kAnswered) {
     RCLCPP_ERROR(logger_, "ClearError(): %s", outcome_name(r.outcome).c_str());
     return {RequestResult::kNoAnswer, mode, 0};
   }
-  if (watched == Watch::kNotSeen || !seen) {
-    // Unwatched after a clear: whatever it released may be moving now. Stopped, once, and
-    // said as unknown (Codex, on #2).
-    auto stop = link_->link.call("Stop()", config_.reply_timeout_ms);
-    RCLCPP_ERROR(
-      logger_, "30004 went quiet after ClearError(); Stop() %s. Look at the arm.",
-      stop.outcome == DashboardLink::Outcome::kAnswered && stop.reply.error_id == 0 ?
-      "was accepted" : "was NOT accepted");
-    return unconfirmed({RequestResult::kNoFeedback, mode, 0});
-  }
   if (r.reply.error_id != 0) {
     return {RequestResult::kControllerRefused, mode, r.reply.error_id};
   }
-  if (in_alarm(*seen)) {return {RequestResult::kStillInAlarm, mode, 0};}
+  // Taken and the alarm still there: it may yet clear, after the watch (Codex, on #2, round 4).
+  if (in_alarm(*seen)) {return unconfirmed({RequestResult::kStillInAlarm, mode, 0});}
   return {RequestResult::kDone, mode, 0};
 }
 
