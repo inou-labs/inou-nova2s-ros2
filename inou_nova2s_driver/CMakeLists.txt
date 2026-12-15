@@ -23,6 +23,8 @@ add_library(${PROJECT_NAME} SHARED
   src/dashboard_link.cpp
   src/config.cpp
   src/nova2s_system.cpp
+  src/shared_link.cpp
+  src/nova2s_dashboard.cpp
 )
 target_include_directories(${PROJECT_NAME} PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -64,6 +66,9 @@ if(BUILD_TESTING)
 
   ament_add_gtest(test_nova2s_system test/test_nova2s_system.cpp TIMEOUT 120)
   target_link_libraries(test_nova2s_system ${PROJECT_NAME} fake_nova2s)
+
+  ament_add_gtest(test_nova2s_dashboard test/test_nova2s_dashboard.cpp TIMEOUT 120)
+  target_link_libraries(test_nova2s_dashboard ${PROJECT_NAME} fake_nova2s)
 
   # The fake controller on its own, for running the whole bringup against it
   # (README "偽のコントローラで起動する"). Built with the tests, never installed.

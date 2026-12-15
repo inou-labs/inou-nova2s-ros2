@@ -34,8 +34,34 @@ Nova2sSystem::~Nova2sSystem()
 {
   end_servo_thread();
   if (active_) {stop_if_commanded("the hardware interface is being destroyed");}
+  done_servoing();
   feedback_.stop();
-  dashboard_.close();
+  release_link(false);
+}
+
+DashboardLink::Result Nova2sSystem::call(const std::string & command, int timeout_ms)
+{
+  if (!link_) {return DashboardLink::Result{};}
+  std::lock_guard<std::mutex> lock(link_->mutex);
+  return link_->link.call(command, timeout_ms);
+}
+
+void Nova2sSystem::done_servoing()
+{
+  if (!link_) {return;}
+  std::lock_guard<std::mutex> lock(link_->mutex);
+  link_->servoing = false;
+}
+
+void Nova2sSystem::release_link(bool close)
+{
+  if (!link_) {return;}
+  {
+    std::lock_guard<std::mutex> lock(link_->mutex);
+    link_->servoing = false;
+    if (close || link_->link.poisoned()) {link_->link.close();}
+  }
+  link_.reset();
 }
 
 CallbackReturn Nova2sSystem::on_init(const hardware_interface::HardwareInfo & info)
@@ -123,25 +149,17 @@ CallbackReturn Nova2sSystem::on_configure(const rclcpp_lifecycle::State &)
   }
 
   if (!config_.read_only) {
-    if (!dashboard_.connect(
-        config_.robot_ip, config_.dashboard_port, config_.connect_timeout_ms, &why))
+    // The connection the dashboard may already hold, or a new one (shared_link.hpp).
+    link_ = shared_link_for(config_.robot_ip, config_.dashboard_port);
+    bool opened;
     {
-      RCLCPP_ERROR(logger_, "Command port %u: %s", config_.dashboard_port, why.c_str());
-      feedback_.stop();
-      return CallbackReturn::FAILURE;
+      std::lock_guard<std::mutex> lock(link_->mutex);
+      opened = open_shared_link(
+        *link_, config_.robot_ip, config_.dashboard_port, config_.connect_timeout_ms, &why);
     }
-    // A question that changes nothing, to learn whether this connection is the controller's
-    // one client and in TCP/IP control mode.
-    auto r = dashboard_.call("RobotMode()", config_.connect_timeout_ms);
-    if (r.outcome != DashboardLink::Outcome::kAnswered || r.reply.error_id != 0) {
-      std::string said = r.said.empty() ? "nothing" : "\"" + r.said + "\"";
-      RCLCPP_ERROR(
-        logger_, "Command port %u: RobotMode() got %s (%s); the controller said %s, %s",
-        config_.dashboard_port, outcome_name(r.outcome).c_str(),
-        r.outcome == DashboardLink::Outcome::kAnswered ?
-        explain_error_id(r.reply.error_id).c_str() : "-",
-        said.c_str(), explain_refusal(r.said).c_str());
-      dashboard_.close();
+    if (!opened) {
+      RCLCPP_ERROR(logger_, "Command port %u: %s", config_.dashboard_port, why.c_str());
+      release_link(false);
       feedback_.stop();
       return CallbackReturn::FAILURE;
     }
@@ -155,7 +173,7 @@ CallbackReturn Nova2sSystem::on_configure(const rclcpp_lifecycle::State &)
 CallbackReturn Nova2sSystem::on_cleanup(const rclcpp_lifecycle::State &)
 {
   end_servo_thread();
-  dashboard_.close();
+  release_link(false);
   feedback_.stop();
   forget_the_state();
   return CallbackReturn::SUCCESS;
@@ -173,9 +191,8 @@ CallbackReturn Nova2sSystem::on_activate(const rclcpp_lifecycle::State &)
     RCLCPP_ERROR(logger_, "Not activating: %s", reason.c_str());
     return CallbackReturn::FAILURE;
   }
-  const Feedback & f = sample->feedback;
-  position_states_rad_ = to_urdf_rad(f.q_actual_deg);
-  velocity_states_rad_s_ = to_urdf_rad(f.qd_actual_deg_s);
+  position_states_rad_ = to_urdf_rad(sample->feedback.q_actual_deg);
+  velocity_states_rad_s_ = to_urdf_rad(sample->feedback.qd_actual_deg_s);
 
   if (config_.read_only) {
     active_ = true;
@@ -189,7 +206,29 @@ CallbackReturn Nova2sSystem::on_activate(const rclcpp_lifecycle::State &)
     return CallbackReturn::FAILURE;
   }
 
-  // Power, alarms and control mode are a person's to change. This driver only refuses.
+  // From here to the servo thread's start the dashboard cannot send anything (it holds this
+  // mutex for a whole request), so what is judged below is what the arm is when ServoJ starts.
+  if (!link_) {
+    RCLCPP_ERROR(logger_, "Not activating: the command port is not open; configure again");
+    return CallbackReturn::FAILURE;
+  }
+  std::unique_lock<std::mutex> link_lock(link_->mutex);
+  sample = feedback_.wait_newer(Clock::now(), config_.stale_after_ms);
+  if (!sample) {
+    RCLCPP_ERROR(logger_, "Not activating: no feedback packet after taking the command port");
+    return CallbackReturn::FAILURE;
+  }
+  reason = judge_feedback(*sample, false);
+  if (!reason.empty()) {
+    RCLCPP_ERROR(logger_, "Not activating: %s", reason.c_str());
+    return CallbackReturn::FAILURE;
+  }
+  const Feedback & f = sample->feedback;
+  position_states_rad_ = to_urdf_rad(f.q_actual_deg);
+  velocity_states_rad_s_ = to_urdf_rad(f.qd_actual_deg_s);
+
+  // Power, alarms and control mode are changed by a person, at the pendant or through the
+  // dashboard's services. This component only refuses.
   if (f.error_status != 0 || f.collision_state != 0 ||
     f.robot_mode != static_cast<std::uint64_t>(RobotMode::kEnable) || f.running_status != 0)
   {
@@ -197,7 +236,8 @@ CallbackReturn Nova2sSystem::on_activate(const rclcpp_lifecycle::State &)
       logger_,
       "Not activating: the arm must be enabled, idle and without alarm, and it is %s "
       "(ErrorStatus %u, CollisionState %u, RunningStatus %u). Enable it, clear the alarm or "
-      "stop what runs at the pendant; this driver sends none of those.",
+      "stop what runs at the pendant (or use the dashboard's services); the arm component "
+      "sends none of those.",
       robot_mode_name(f.robot_mode).c_str(), f.error_status, f.collision_state,
       f.running_status);
     return CallbackReturn::FAILURE;
@@ -212,10 +252,12 @@ CallbackReturn Nova2sSystem::on_activate(const rclcpp_lifecycle::State &)
       return CallbackReturn::FAILURE;
     }
   }
-  if (!dashboard_.connected() || dashboard_.poisoned()) {
+  if (!link_->link.connected() || link_->link.poisoned()) {
     RCLCPP_ERROR(logger_, "Not activating: the command port is not usable; configure again");
     return CallbackReturn::FAILURE;
   }
+  link_->servoing = true;
+  link_lock.unlock();
 
   // The first command is where the arm IS, so nothing jumps when a controller starts.
   position_commands_rad_ = position_states_rad_;
@@ -246,6 +288,7 @@ CallbackReturn Nova2sSystem::on_deactivate(const rclcpp_lifecycle::State &)
   end_servo_thread();
   stop_if_commanded("the hardware is being deactivated");
   active_ = false;
+  done_servoing();
   return CallbackReturn::SUCCESS;
 }
 
@@ -254,7 +297,7 @@ CallbackReturn Nova2sSystem::on_shutdown(const rclcpp_lifecycle::State &)
   end_servo_thread();
   stop_if_commanded("the hardware is shutting down");
   active_ = false;
-  dashboard_.close();
+  release_link(false);
   feedback_.stop();
   forget_the_state();
   return CallbackReturn::SUCCESS;
@@ -266,7 +309,8 @@ CallbackReturn Nova2sSystem::on_error(const rclcpp_lifecycle::State &)
   stop_if_commanded("the hardware reported an error");
   active_ = false;
   forget_the_state();
-  dashboard_.close();
+  // After an error the connection may be out of step: closed, for the dashboard too.
+  release_link(true);
   feedback_.stop();
   RCLCPP_ERROR(logger_, "Hardware in error: %s. Configure it again to use it.", fault().c_str());
   return CallbackReturn::SUCCESS;
@@ -399,7 +443,7 @@ void Nova2sSystem::stop_if_commanded(const std::string & because)
 bool Nova2sSystem::stop_and_watch(const std::string & because)
 {
   const auto began = Clock::now();
-  auto r = dashboard_.call("Stop()", config_.stop_timeout_ms);
+  auto r = call("Stop()", config_.stop_timeout_ms);
   const bool accepted =
     r.outcome == DashboardLink::Outcome::kAnswered && r.reply.error_id == 0;
   // Only packets that arrived AFTER the reply count: one from before says nothing about
@@ -553,7 +597,7 @@ void Nova2sSystem::servo_loop()
     const std::string sentence = servoj_command(
       command, decision.t_s, config_.servo_aheadtime, config_.servo_gain);
     previous_send = Clock::now();
-    auto r = dashboard_.call(sentence, config_.reply_timeout_ms);
+    auto r = call(sentence, config_.reply_timeout_ms);
     switch (r.outcome) {
       case DashboardLink::Outcome::kAnswered: {
           if (r.reply.error_id != 0) {
