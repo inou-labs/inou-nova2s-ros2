@@ -316,6 +316,31 @@ TEST_F(DashboardTest, WatchesFromTheSendingEvenWhenTheClearIsNotAnswered)
   EXPECT_FALSE(fake.running());
 }
 
+TEST_F(DashboardTest, SeesAMotionThatIsOverBeforeTheClearIsAnswered)
+{
+  // Starts and ends while the reply is awaited (Codex, on #2, round 2).
+  fake.raise_alarm();
+  fake.knobs.clear_starts_motion = true;
+  fake.knobs.clear_motion_ms = 40;
+  fake.knobs.clear_reply_delay_ms = 150;  // reply_timeout_ms is 200
+  ASSERT_TRUE(bring_up());
+  EXPECT_EQ(ask(RequestKind::kClearError).result, RequestResult::kMovedAfterClear);
+  EXPECT_EQ(fake.count("Stop"), 1u);
+}
+
+TEST_F(DashboardTest, AFailedProbeOnConfiguringLeavesThePortOutOfStep)
+{
+  ASSERT_TRUE(bring_up());
+  arm = make_arm();
+  ASSERT_EQ(arm->on_configure(state), CallbackReturn::SUCCESS);
+  ASSERT_EQ(arm->on_error(state), CallbackReturn::SUCCESS);  // out of step
+  fake.knobs.not_tcp_mode = true;
+  EXPECT_EQ(arm->on_configure(state), CallbackReturn::FAILURE);  // RobotMode() refused
+  fake.knobs.not_tcp_mode = false;
+  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kPortUnusable);
+  EXPECT_EQ(fake.count("DI"), 0u);
+}
+
 TEST_F(DashboardTest, AClearNotAnsweredIsNotDone)
 {
   fake.raise_alarm();

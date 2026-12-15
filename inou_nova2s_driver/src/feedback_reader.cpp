@@ -1,6 +1,8 @@
 #include "inou_nova2s_driver/feedback_reader.hpp"
 
 #include <algorithm>
+#include <cmath>
+
 
 namespace inou_nova2s_driver
 {
@@ -102,6 +104,16 @@ void FeedbackReader::run()
         buffer.begin(), buffer.begin() + start + static_cast<std::ptrdiff_t>(kFeedbackBytes));
       if (decoded) {
         newest = decoded;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (marking_) {
+          bool moving = decoded->running_status != 0;
+          for (double v : decoded->qd_actual_deg_s) {
+            if (!(std::fabs(v) < mark_threshold_deg_s_)) {moving = true;}
+          }
+          since_mark_.moved = since_mark_.moved || moving;
+          ++since_mark_.packets;
+          since_mark_.last = *decoded;
+        }
       } else {
         std::lock_guard<std::mutex> lock(mutex_);
         problem_ = why;
@@ -109,10 +121,36 @@ void FeedbackReader::run()
     }
     if (newest) {
       std::lock_guard<std::mutex> lock(mutex_);
-      latest_ = FeedbackSample{*newest, std::chrono::steady_clock::now()};
+      const auto now = std::chrono::steady_clock::now();
+      latest_ = FeedbackSample{*newest, now};
       ++packets_;
+      if (marking_) {
+        since_mark_.longest_gap_ms = std::max(
+          since_mark_.longest_gap_ms,
+          std::chrono::duration<double, std::milli>(now - last_arrival_).count());
+        last_arrival_ = now;
+      }
     }
   }
+}
+
+void FeedbackReader::mark(double at_rest_below_deg_s)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  marking_ = true;
+  mark_threshold_deg_s_ = at_rest_below_deg_s;
+  last_arrival_ = std::chrono::steady_clock::now();
+  since_mark_ = SinceMark{};
+}
+
+FeedbackReader::SinceMark FeedbackReader::since_mark() const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  SinceMark out = since_mark_;
+  out.longest_gap_ms = std::max(
+    out.longest_gap_ms,
+    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - last_arrival_).count());
+  return out;
 }
 
 }  // namespace inou_nova2s_driver

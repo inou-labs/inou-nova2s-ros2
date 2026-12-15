@@ -34,7 +34,6 @@ bool open_shared_link(
     return false;
   }
   if (!shared.link.connect(host, port, timeout_ms, why)) {return false;}
-  shared.out_of_step = false;
   auto r = shared.link.call("RobotMode()", timeout_ms);
   if (r.outcome != DashboardLink::Outcome::kAnswered || r.reply.error_id != 0) {
     if (why) {
@@ -45,8 +44,11 @@ bool open_shared_link(
         explain_refusal(r.said);
     }
     shared.link.close();
+    // A probe that failed leaves it out of step: only another configure tries again (Codex, on #2).
+    shared.out_of_step = true;
     return false;
   }
+  shared.out_of_step = false;
   return true;
 }
 

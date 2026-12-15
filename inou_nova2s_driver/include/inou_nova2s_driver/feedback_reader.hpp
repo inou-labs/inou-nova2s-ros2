@@ -41,6 +41,19 @@ public:
   std::optional<FeedbackSample> wait_newer(
     std::chrono::steady_clock::time_point after, int timeout_ms) const;
 
+  // Watching every packet from a moment on, not only the newest: whether ANY showed the arm
+  // moving, and the longest silence. A motion that starts and ends between two looks at
+  // latest() is still seen (Codex, on #2). `at_rest_below_deg_s` as Nova2sDashboard's.
+  struct SinceMark
+  {
+    bool moved = false;            // RunningStatus non-zero, or a joint at or above the threshold
+    double longest_gap_ms = 0.0;   // from the mark to the first packet, between packets, to now
+    std::uint64_t packets = 0;
+    std::optional<Feedback> last;
+  };
+  void mark(double at_rest_below_deg_s);
+  SinceMark since_mark() const;
+
   bool connected() const {return connected_.load();}
   std::string last_problem() const;
   std::uint64_t packets() const {return packets_.load();}
@@ -55,6 +68,10 @@ private:
   std::atomic<std::uint64_t> packets_{0};
   mutable std::mutex mutex_;
   std::optional<FeedbackSample> latest_;
+  bool marking_ = false;
+  double mark_threshold_deg_s_ = 0.0;
+  std::chrono::steady_clock::time_point last_arrival_{};
+  SinceMark since_mark_;
   std::string problem_;
 };
 

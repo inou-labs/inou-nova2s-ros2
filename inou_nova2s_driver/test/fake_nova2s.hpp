@@ -46,6 +46,8 @@ public:
     std::atomic<int> mode_change_delay_ms{0};     // EnableRobot()/DisableRobot() take effect this late
     std::atomic<bool> swallow_clear{false};       // run ClearError() but never answer
     std::atomic<int> silence_after_clear_ms{-1};  // 30004 goes quiet this long after ClearError()
+    std::atomic<int> clear_reply_delay_ms{0};
+    std::atomic<int> clear_motion_ms{1000};       // how long the motion clear_starts_motion runs
   };
 
   explicit FakeNova2s(std::uint16_t dashboard_port = 0, std::uint16_t feedback_port = 0);

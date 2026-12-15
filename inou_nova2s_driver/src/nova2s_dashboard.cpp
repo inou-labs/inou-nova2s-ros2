@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <thread>
 
 #include "inou_nova2s_driver/dashboard.hpp"
 
@@ -387,15 +388,10 @@ Nova2sDashboard::Outcome Nova2sDashboard::power(
 Nova2sDashboard::Watch Nova2sDashboard::watch_at_rest(
   Clock::time_point since, int window_ms, std::optional<Feedback> * last_seen)
 {
+  // Every packet since the mark (set before the sentence went out) counts, those that came
+  // while the reply was awaited included (feedback_reader.hpp, SinceMark).
   const auto deadline = since + std::chrono::milliseconds(window_ms);
-  auto last = since;
-  while (Clock::now() < deadline) {
-    // Each packet within stale_after_ms of the one before, or the watch has a gap in it.
-    auto p = feedback_.wait_newer(last, config_.stale_after_ms);
-    if (!p) {return Watch::kNotSeen;}
-    last = p->received_at;
-    *last_seen = p->feedback;
-    if (!at_rest(p->feedback)) {
+  auto stop_it = [&]() {
       // On a poisoned link Stop() is still the one sentence that goes out (dashboard_link.hpp).
       auto stop = link_->link.call("Stop()", config_.reply_timeout_ms);
       RCLCPP_ERROR(
@@ -403,9 +399,18 @@ Nova2sDashboard::Watch Nova2sDashboard::watch_at_rest(
         stop.outcome == DashboardLink::Outcome::kAnswered && stop.reply.error_id == 0 ?
         "was accepted" : "was NOT accepted");
       return Watch::kMovedAndStopSent;
+    };
+  while (true) {
+    auto seen = feedback_.since_mark();
+    *last_seen = seen.last;
+    if (seen.moved) {return stop_it();}
+    if (seen.longest_gap_ms > config_.stale_after_ms) {return Watch::kNotSeen;}
+    if (Clock::now() >= deadline) {
+      // Never "at rest" from no packet at all, nor from a window that has already gone by.
+      return seen.packets > 0 ? Watch::kStillAtRest : Watch::kNotSeen;
     }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
-  return Watch::kStillAtRest;
 }
 
 Nova2sDashboard::Outcome Nova2sDashboard::clear_error(std::unique_lock<std::mutex> &)
@@ -418,23 +423,29 @@ Nova2sDashboard::Outcome Nova2sDashboard::clear_error(std::unique_lock<std::mute
   if (!at_rest(s->feedback)) {return {RequestResult::kMoving, kNan, 0};}
 
   RCLCPP_WARN(logger_, "Sending ClearError(), as asked. It does not enable the arm.");
-  // The watch starts when the sentence goes out, not when its reply comes: a queue the alarm
-  // held may run as soon as it is cleared, and the reply may be late or lost (Codex, on #2).
-  // The reply is waited for only reply_timeout_ms, the longest the arm goes unwatched.
+  // Every packet from before the sentence goes out is watched, those that come while its reply
+  // is awaited too: a queue the alarm held may run as soon as it is cleared, even a motion that
+  // is over before the reply, and the reply may be late or lost (Codex, on #2). The reply is
+  // awaited only reply_timeout_ms: the longest a motion can go on before Stop() can be sent
+  // (one command port, one sentence at a time).
+  feedback_.mark(config_.at_rest_below_deg_s);
   const auto sent_at = Clock::now();
   auto r = link_->link.call("ClearError()", config_.reply_timeout_ms);
   if (r.outcome == DashboardLink::Outcome::kNotConnected) {
     return {RequestResult::kPortUnusable, kNan, 0};
   }
   std::optional<Feedback> seen;
-  const auto watched = watch_at_rest(sent_at, config_.power_timeout_ms, &seen);
+  // The window runs at least power_timeout_ms past the reply, whenever the reply came.
+  const int window_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+      Clock::now() - sent_at).count()) + config_.power_timeout_ms;
+  const auto watched = watch_at_rest(sent_at, window_ms, &seen);
   const double mode = seen ? static_cast<double>(seen->robot_mode) : kNan;
   if (watched == Watch::kMovedAndStopSent) {return {RequestResult::kMovedAfterClear, mode, 0};}
   if (r.outcome != DashboardLink::Outcome::kAnswered) {
     RCLCPP_ERROR(logger_, "ClearError(): %s", outcome_name(r.outcome).c_str());
     return {RequestResult::kNoAnswer, mode, 0};
   }
-  if (watched == Watch::kNotSeen) {return {RequestResult::kNoFeedback, mode, 0};}
+  if (watched == Watch::kNotSeen || !seen) {return {RequestResult::kNoFeedback, mode, 0};}
   if (r.reply.error_id != 0) {
     return {RequestResult::kControllerRefused, mode, r.reply.error_id};
   }

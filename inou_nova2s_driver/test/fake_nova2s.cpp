@@ -177,6 +177,7 @@ void FakeNova2s::serve_dashboard(int fd)
       int delay_ms = 0;
       if (sentence.rfind("ServoJ(", 0) == 0) {delay_ms = knobs.servoj_reply_delay_ms;}
       if (sentence == "Stop()") {delay_ms = knobs.stop_reply_delay_ms;}
+      if (sentence == "ClearError()") {delay_ms = knobs.clear_reply_delay_ms;}
       std::string text = answer(sentence, &reply);
       if (!reply) {continue;}
       if (delay_ms > 0) {
@@ -227,7 +228,7 @@ std::string FakeNova2s::answer(const std::string & sentence, bool * reply)
     if (knobs.clear_starts_motion) {
       auto target = q_;
       target[0] += 5.0;
-      queue_.push_back(Segment{next_id_++, target, 1.0});
+      queue_.push_back(Segment{next_id_++, target, knobs.clear_motion_ms / 1000.0});
     }
     if (knobs.silence_after_clear_ms >= 0) {
       silent_from_ = std::chrono::steady_clock::now() +
