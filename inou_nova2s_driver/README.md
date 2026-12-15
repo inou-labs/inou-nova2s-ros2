@@ -47,7 +47,7 @@ DobotStudio Pro、Inou Robot Studio の `nova2s` アダプタ、Dobot の ROS �
 
 | 種類 | 名前 | 意味 |
 |---|---|---|
-| command | `request_seq` | 前より大きい整数を書くと要求が始まる |
+| command | `request_seq` | 前より大きい整数（2^53−1 まで）を書くと要求が始まる |
 | command | `request_kind` | 1 有効化、2 無効化、3 アラーム解除、4 出力を設定、5 出力を読む、6 入力を読む |
 | command | `request_terminal` | IO の端子（1 から） |
 | command | `request_value` | 出力を設定するときの 0／1 |

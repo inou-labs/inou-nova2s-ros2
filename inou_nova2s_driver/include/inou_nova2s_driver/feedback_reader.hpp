@@ -50,6 +50,7 @@ public:
     double longest_gap_ms = 0.0;   // from the mark to the first packet, between packets, to now
     std::uint64_t packets = 0;
     std::optional<Feedback> last;
+    std::chrono::steady_clock::time_point last_at{};  // when `last` arrived
   };
   void mark(double at_rest_below_deg_s);
   SinceMark since_mark() const;

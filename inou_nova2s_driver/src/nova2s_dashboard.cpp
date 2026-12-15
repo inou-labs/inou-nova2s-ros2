@@ -22,6 +22,7 @@ constexpr std::uint64_t kEnabled = static_cast<std::uint64_t>(RobotMode::kEnable
 constexpr std::uint64_t kInError = static_cast<std::uint64_t>(RobotMode::kError);
 
 bool whole(double v) {return std::isfinite(v) && std::floor(v) == v;}
+constexpr double kLargestSeq = 9007199254740991.0;  // 2^53 - 1
 
 // 0 unless `v` is exactly one of the request kinds; checked as a double, before any cast
 // (a cast of 1e30 to int is undefined; Codex, on #2).
@@ -257,7 +258,8 @@ return_type Nova2sDashboard::read(const rclcpp::Time &, const rclcpp::Duration &
 return_type Nova2sDashboard::write(const rclcpp::Time &, const rclcpp::Duration &)
 {
   const double seq = seq_command_;
-  if (!whole(seq) || seq <= last_seq_seen_) {return return_type::OK;}
+  // Only numbers a double counts exactly: one beyond would leave no next (Codex, on #2).
+  if (!whole(seq) || seq <= last_seq_seen_ || seq > kLargestSeq) {return return_type::OK;}
   last_seq_seen_ = seq;
   Request r{seq, kind_of(kind_command_), terminal_command_, value_command_};
   {
@@ -412,7 +414,8 @@ Nova2sDashboard::Outcome Nova2sDashboard::unconfirmed(Outcome outcome)
 }
 
 Nova2sDashboard::Watch Nova2sDashboard::watch_at_rest(
-  Clock::time_point since, int window_ms, std::optional<Feedback> * last_seen)
+  Clock::time_point since, int window_ms, Clock::time_point answered_at,
+  std::optional<Feedback> * last_seen)
 {
   // Every packet since the mark (set before the sentence went out) counts, those that came
   // while the reply was awaited included (feedback_reader.hpp, SinceMark).
@@ -432,8 +435,9 @@ Nova2sDashboard::Watch Nova2sDashboard::watch_at_rest(
     if (seen.moved) {return stop_it();}
     if (seen.longest_gap_ms > config_.stale_after_ms) {return Watch::kNotSeen;}
     if (Clock::now() >= deadline) {
-      // Never "at rest" from no packet at all, nor from a window that has already gone by.
-      return seen.packets > 0 ? Watch::kStillAtRest : Watch::kNotSeen;
+      // Never "at rest" from no packet at all, nor from packets that all came before the
+      // reply (Codex, on #2, rounds 3 and 5): at least one after it, within the window.
+      return seen.packets > 0 && seen.last_at >= answered_at ? Watch::kStillAtRest : Watch::kNotSeen;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
@@ -461,10 +465,11 @@ Nova2sDashboard::Outcome Nova2sDashboard::clear_error(std::unique_lock<std::mute
     return {RequestResult::kPortUnusable, kNan, 0};
   }
   std::optional<Feedback> seen;
-  // The window runs at least power_timeout_ms past the reply, whenever the reply came.
+  // The window runs power_timeout_ms past the reply, whenever the reply came.
+  const auto answered_at = Clock::now();
   const int window_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
-      Clock::now() - sent_at).count()) + config_.power_timeout_ms;
-  const auto watched = watch_at_rest(sent_at, window_ms, &seen);
+      answered_at - sent_at).count()) + config_.power_timeout_ms;
+  const auto watched = watch_at_rest(sent_at, window_ms, answered_at, &seen);
   const double mode = seen ? static_cast<double>(seen->robot_mode) : kNan;
   if (watched == Watch::kMovedAndStopSent) {
     return unconfirmed({RequestResult::kMovedAfterClear, mode, 0});

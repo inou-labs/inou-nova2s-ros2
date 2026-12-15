@@ -51,6 +51,9 @@ void Nova2sSystem::done_servoing()
   if (!link_) {return;}
   std::lock_guard<std::mutex> lock(link_->mutex);
   if (link_->servo_owner == this) {
+    // A stop not confirmed leaves what was queued free to run later: the dashboard does not
+    // get the port back until a person configures again (Codex, on #2, round 5).
+    if (stop_unconfirmed_) {link_->out_of_step = true;}
     link_->servoing = false;
     link_->servo_owner = nullptr;
   }
@@ -62,6 +65,7 @@ void Nova2sSystem::release_link(bool close)
   {
     std::lock_guard<std::mutex> lock(link_->mutex);
     const bool mine = link_->servo_owner == this;
+    if (mine && stop_unconfirmed_) {link_->out_of_step = true;}
     if (mine) {
       link_->servoing = false;
       link_->servo_owner = nullptr;

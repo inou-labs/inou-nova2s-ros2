@@ -558,6 +558,57 @@ TEST_F(DashboardTest, OnlyTheArmThatServosMaySayItStopped)
   EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kDone);
 }
 
+TEST_F(DashboardTest, AnArmStopNotConfirmedKeepsThePortFromTheDashboard)
+{
+  // What was queued may still run after the arm lets go (Codex, on #2, round 5).
+  ASSERT_TRUE(bring_up());
+  arm = make_arm();
+  auto arm_states = arm->export_state_interfaces();
+  auto arm_commands = arm->export_command_interfaces();
+  ASSERT_EQ(arm->on_configure(state), CallbackReturn::SUCCESS);
+  ASSERT_EQ(arm->on_activate(state), CallbackReturn::SUCCESS);
+  rclcpp::Time time(0, 0, RCL_STEADY_TIME);
+  rclcpp::Duration period(0, 8000000);
+  const auto began = std::chrono::steady_clock::now();
+  for (auto next = began; std::chrono::steady_clock::now() - began < 150ms; ) {
+    ASSERT_EQ(arm->read(time, period), return_type::OK);
+    const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+    (void)arm_commands[0].set_value(std::min(5.0, 20.0 * t) * M_PI / 180.0);
+    ASSERT_EQ(arm->write(time, period), return_type::OK);
+    next += 8ms;
+    std::this_thread::sleep_until(next);
+  }
+  fake.knobs.stop_error_id = -1;
+  ASSERT_EQ(arm->on_deactivate(state), CallbackReturn::SUCCESS);
+  EXPECT_EQ(fake.count("Stop"), 1u);
+  std::this_thread::sleep_for(300ms);  // at rest anyway
+  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kPortUnusable);
+  EXPECT_EQ(fake.count("DI"), 0u);
+}
+
+TEST_F(DashboardTest, AClearIsNotDoneFromPacketsThatCameBeforeTheReply)
+{
+  // The stream falls silent just before the reply (Codex, on #2, round 5).
+  fake.raise_alarm();
+  fake.knobs.clear_reply_delay_ms = 100;
+  fake.knobs.silence_after_clear_ms = 60;  // stale_after_ms is 50: only the window would end it
+  ASSERT_TRUE(bring_up());
+  EXPECT_NE(ask(RequestKind::kClearError).result, RequestResult::kDone);
+}
+
+TEST_F(DashboardTest, ASeqBeyondWhatADoubleCountsIsIgnored)
+{
+  ASSERT_TRUE(bring_up());
+  command("request_kind", static_cast<double>(RequestKind::kReadInput));
+  command("request_terminal", 1);
+  command("request_seq", 1e30);
+  cycle();
+  std::this_thread::sleep_for(50ms);
+  cycle();
+  EXPECT_EQ(fake.count("DI"), 0u);
+  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kDone);  // still counts on
+}
+
 TEST(DashboardConfig, HasNoDefaultForTheTerminalCounts)
 {
   auto params = dashboard_params(29999, 30004);
