@@ -13,7 +13,8 @@
 //            request_kind      RequestKind
 //            request_terminal  for IO: the terminal, 1-based
 //            request_value     for set_output: 0 or 1
-//   state    request_done      the request_seq of the last request that finished
+//   state    request_done      the request_seq of the last request that finished (or was
+//                              cancelled by a deactivation before it started)
 //            request_busy      the request_seq of the last request refused because another
 //                              had not finished (kept apart, so neither hides the other)
 //            request_result    RequestResult of that request
@@ -79,6 +80,7 @@ enum class RequestResult : int
   kStillInAlarm = 13,      // ClearError() taken, the alarm is still there
   kMovedAfterClear = 14,   // the arm moved after ClearError(); Stop() was sent; state unknown
   kReadbackDiffers = 15,   // the output read back is not what was set
+  kCancelled = 16,         // taken, then the dashboard was deactivated before it started
 };
 
 struct DashboardConfig
@@ -138,6 +140,8 @@ private:
   Outcome run(const Request & request);
   Outcome power(RequestKind kind, std::unique_lock<std::mutex> & lock);
   Outcome clear_error(std::unique_lock<std::mutex> & lock);
+  // With the link's mutex held: marks the port out of step and passes `outcome` on.
+  Outcome unconfirmed(Outcome outcome);
   // Watches 30004 from `since` for `window_ms`, stopping the arm at the first motion. Every
   // gap longer than stale_after_ms ends it as not seen.
   enum class Watch { kStillAtRest, kMovedAndStopSent, kNotSeen };

@@ -1,12 +1,20 @@
 #include "inou_nova2s_driver/shared_link.hpp"
 
+#include <chrono>
 #include <map>
+#include <string>
+#include <thread>
 #include <utility>
 
 #include "inou_nova2s_driver/dashboard.hpp"
 
 namespace inou_nova2s_driver
 {
+
+namespace
+{
+constexpr std::chrono::milliseconds kOccupiedRetry{50};
+}  // namespace
 
 std::shared_ptr<SharedLink> shared_link_for(const std::string & host, std::uint16_t port)
 {
@@ -33,8 +41,20 @@ bool open_shared_link(
     if (why) {*why = "the arm is servoing on a connection that is not usable; it has to stop first";}
     return false;
   }
-  if (!shared.link.connect(host, port, timeout_ms, why)) {return false;}
-  auto r = shared.link.call("RobotMode()", timeout_ms);
+  // Closing our old connection and opening a new one at once, the controller may not have
+  // let the old one go and refuse the new as "occupied". That refusal (our own old
+  // connection, nothing sent on it) is waited out within timeout_ms; nothing else is retried.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  DashboardLink::Result r;
+  while (true) {
+    if (!shared.link.connect(host, port, timeout_ms, why)) {return false;}
+    r = shared.link.call("RobotMode()", timeout_ms);
+    const bool occupied = r.outcome != DashboardLink::Outcome::kAnswered &&
+      r.said.find("occupied") != std::string::npos;
+    if (!occupied || std::chrono::steady_clock::now() + kOccupiedRetry >= deadline) {break;}
+    shared.link.close();
+    std::this_thread::sleep_for(kOccupiedRetry);
+  }
   if (r.outcome != DashboardLink::Outcome::kAnswered || r.reply.error_id != 0) {
     if (why) {
       *why = "RobotMode() got " + outcome_name(r.outcome) + " (" +

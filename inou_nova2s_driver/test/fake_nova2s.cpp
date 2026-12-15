@@ -349,6 +349,12 @@ void FakeNova2s::accept_feedback()
   }
 }
 
+std::uint64_t FakeNova2s::robot_mode() const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  return mode_now();
+}
+
 std::uint64_t FakeNova2s::mode_now() const
 {
   if (forced_mode_) {return forced_mode_;}

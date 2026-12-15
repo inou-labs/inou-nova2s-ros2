@@ -251,6 +251,18 @@ TEST_F(DashboardTest, TakenButNotSeenIsNotDone)
   auto a = ask(RequestKind::kEnable);
   EXPECT_EQ(a.result, RequestResult::kNotReached);
   EXPECT_EQ(a.value, 4.0);
+  // It may still happen: nothing more until configured again, the arm's activation neither
+  // (Codex, on #2, round 3).
+  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kPortUnusable);
+  arm = make_arm();
+  for (int i = 0; i < 300 && fake.robot_mode() != 5; ++i) {  // the enable comes through
+    std::this_thread::sleep_for(10ms);
+  }
+  ASSERT_EQ(fake.robot_mode(), 5u);
+  std::this_thread::sleep_for(50ms);  // and is in a packet
+  EXPECT_EQ(arm->on_configure(state), CallbackReturn::SUCCESS);  // a person configures again
+  EXPECT_EQ(arm->on_activate(state), CallbackReturn::SUCCESS);
+  ASSERT_EQ(arm->on_deactivate(state), CallbackReturn::SUCCESS);
 }
 
 TEST_F(DashboardTest, NoAnswerLeavesThePortOutOfStepAndNothingIsResent)
@@ -301,6 +313,7 @@ TEST_F(DashboardTest, StopsAnArmThatMovesAfterTheClear)
   EXPECT_EQ(fake.count("Stop"), 1u);
   std::this_thread::sleep_for(50ms);
   EXPECT_FALSE(fake.running());
+  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kPortUnusable);
 }
 
 TEST_F(DashboardTest, WatchesFromTheSendingEvenWhenTheClearIsNotAnswered)
@@ -357,6 +370,9 @@ TEST_F(DashboardTest, AStreamThatFallsSilentAfterTheClearIsNotDone)
   fake.knobs.silence_after_clear_ms = 30;
   ASSERT_TRUE(bring_up());
   EXPECT_EQ(ask(RequestKind::kClearError).result, RequestResult::kNoFeedback);
+  // Unwatched after a clear: stopped once, and out of step (Codex, on #2, round 3).
+  EXPECT_EQ(fake.count("Stop"), 1u);
+  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kPortUnusable);
 }
 
 TEST_F(DashboardTest, ABusyRefusalDoesNotHideTheResultOfTheOneThatRuns)
@@ -502,6 +518,23 @@ TEST_F(DashboardTest, TheArmComponentAloneStillSendsNoneOfAPersonsActs)
   for (const char * never : {"EnableRobot", "DisableRobot", "ClearError"}) {
     EXPECT_EQ(fake.count(never), 0u) << never;
   }
+}
+
+TEST_F(DashboardTest, OnlyTheArmThatServosMaySayItStopped)
+{
+  // Two arm components on one controller (Codex, on #2, round 3).
+  ASSERT_TRUE(bring_up());
+  arm = make_arm();
+  auto other = make_arm();
+  ASSERT_EQ(arm->on_configure(state), CallbackReturn::SUCCESS);
+  ASSERT_EQ(other->on_configure(state), CallbackReturn::SUCCESS);
+  ASSERT_EQ(arm->on_activate(state), CallbackReturn::SUCCESS);
+  EXPECT_EQ(other->on_activate(state), CallbackReturn::FAILURE);
+  ASSERT_EQ(other->on_cleanup(state), CallbackReturn::SUCCESS);
+  EXPECT_EQ(ask(RequestKind::kDisable).result, RequestResult::kArmServoing);
+  EXPECT_EQ(fake.count("DisableRobot"), 0u);
+  ASSERT_EQ(arm->on_deactivate(state), CallbackReturn::SUCCESS);
+  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kDone);
 }
 
 TEST(DashboardConfig, HasNoDefaultForTheTerminalCounts)

@@ -68,6 +68,7 @@ public:
   std::vector<std::string> sentences() const;
   std::size_t count(const std::string & name) const;  // sentences starting with name + "("
   bool running() const;
+  std::uint64_t robot_mode() const;  // what the next packet will say
 
   Knobs knobs;
 

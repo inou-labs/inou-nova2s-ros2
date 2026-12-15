@@ -59,6 +59,7 @@ std::string result_name(RequestResult r)
     case RequestResult::kStillInAlarm: return "still in an alarm";
     case RequestResult::kMovedAfterClear: return "the arm moved after ClearError()";
     case RequestResult::kReadbackDiffers: return "the output read back differs";
+    case RequestResult::kCancelled: return "cancelled by a deactivation before it started";
   }
   return "?";
 }
@@ -188,7 +189,12 @@ CallbackReturn Nova2sDashboard::on_deactivate(const rclcpp_lifecycle::State &)
   // started is watched to its end before this returns (Codex, on #2).
   std::unique_lock<std::mutex> lock(mutex_);
   accepting_ = false;
-  pending_.reset();
+  if (pending_) {
+    // Said, so whoever waits for this number is answered (Codex, on #2).
+    finished_seq_ = pending_->seq;
+    finished_ = Outcome{RequestResult::kCancelled, kNan, 0};
+    pending_.reset();
+  }
   idle_.wait(lock, [this] {return !busy_;});
   return CallbackReturn::SUCCESS;
 }
@@ -351,6 +357,7 @@ Nova2sDashboard::Outcome Nova2sDashboard::power(
   if (!s) {return {RequestResult::kNoFeedback, kNan, 0};}
   const Feedback & f = s->feedback;
   if (in_alarm(f) || f.collision_state != 0) {return {RequestResult::kAlarm, kNan, 0};}
+  // Below: once the sentence is taken, an outcome other than done is unconfirmed().
   if (f.robot_mode != (enable ? kDisabled : kEnabled)) {
     return {RequestResult::kWrongState, static_cast<double>(f.robot_mode), 0};
   }
@@ -377,12 +384,24 @@ Nova2sDashboard::Outcome Nova2sDashboard::power(
   double seen = kNan;
   while (Clock::now() < deadline) {
     auto p = feedback_.wait_newer(last, config_.stale_after_ms);
-    if (!p) {return {RequestResult::kNoFeedback, seen, 0};}
+    if (!p) {return unconfirmed({RequestResult::kNoFeedback, seen, 0});}
     last = p->received_at;
     seen = static_cast<double>(p->feedback.robot_mode);
     if (p->feedback.robot_mode == wanted) {return {RequestResult::kDone, seen, 0};}
   }
-  return {RequestResult::kNotReached, seen, 0};
+  return unconfirmed({RequestResult::kNotReached, seen, 0});
+}
+
+Nova2sDashboard::Outcome Nova2sDashboard::unconfirmed(Outcome outcome)
+{
+  // Taken by the controller and not seen to have happened: it may still happen, after the
+  // arm has been judged and activated. Nothing uses the port until a person configures a
+  // component again (Codex, on #2).
+  link_->out_of_step = true;
+  RCLCPP_ERROR(
+    logger_, "%s: the command port is out of step until a component is configured again",
+    result_name(outcome.result).c_str());
+  return outcome;
 }
 
 Nova2sDashboard::Watch Nova2sDashboard::watch_at_rest(
@@ -440,12 +459,23 @@ Nova2sDashboard::Outcome Nova2sDashboard::clear_error(std::unique_lock<std::mute
       Clock::now() - sent_at).count()) + config_.power_timeout_ms;
   const auto watched = watch_at_rest(sent_at, window_ms, &seen);
   const double mode = seen ? static_cast<double>(seen->robot_mode) : kNan;
-  if (watched == Watch::kMovedAndStopSent) {return {RequestResult::kMovedAfterClear, mode, 0};}
+  if (watched == Watch::kMovedAndStopSent) {
+    return unconfirmed({RequestResult::kMovedAfterClear, mode, 0});
+  }
   if (r.outcome != DashboardLink::Outcome::kAnswered) {
     RCLCPP_ERROR(logger_, "ClearError(): %s", outcome_name(r.outcome).c_str());
     return {RequestResult::kNoAnswer, mode, 0};
   }
-  if (watched == Watch::kNotSeen || !seen) {return {RequestResult::kNoFeedback, mode, 0};}
+  if (watched == Watch::kNotSeen || !seen) {
+    // Unwatched after a clear: whatever it released may be moving now. Stopped, once, and
+    // said as unknown (Codex, on #2).
+    auto stop = link_->link.call("Stop()", config_.reply_timeout_ms);
+    RCLCPP_ERROR(
+      logger_, "30004 went quiet after ClearError(); Stop() %s. Look at the arm.",
+      stop.outcome == DashboardLink::Outcome::kAnswered && stop.reply.error_id == 0 ?
+      "was accepted" : "was NOT accepted");
+    return unconfirmed({RequestResult::kNoFeedback, mode, 0});
+  }
   if (r.reply.error_id != 0) {
     return {RequestResult::kControllerRefused, mode, r.reply.error_id};
   }

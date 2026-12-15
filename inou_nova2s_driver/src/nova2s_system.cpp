@@ -50,7 +50,10 @@ void Nova2sSystem::done_servoing()
 {
   if (!link_) {return;}
   std::lock_guard<std::mutex> lock(link_->mutex);
-  link_->servoing = false;
+  if (link_->servo_owner == this) {
+    link_->servoing = false;
+    link_->servo_owner = nullptr;
+  }
 }
 
 void Nova2sSystem::release_link(bool close)
@@ -58,7 +61,16 @@ void Nova2sSystem::release_link(bool close)
   if (!link_) {return;}
   {
     std::lock_guard<std::mutex> lock(link_->mutex);
-    link_->servoing = false;
+    const bool mine = link_->servo_owner == this;
+    if (mine) {
+      link_->servoing = false;
+      link_->servo_owner = nullptr;
+    }
+    // Another arm still servoing on this connection keeps it as it is.
+    if (!mine && link_->servoing) {
+      link_.reset();
+      return;
+    }
     if (close || link_->link.poisoned()) {
       link_->link.close();
       link_->out_of_step = true;
@@ -259,7 +271,12 @@ CallbackReturn Nova2sSystem::on_activate(const rclcpp_lifecycle::State &)
     RCLCPP_ERROR(logger_, "Not activating: the command port is not usable; configure again");
     return CallbackReturn::FAILURE;
   }
+  if (link_->servoing) {
+    RCLCPP_ERROR(logger_, "Not activating: another arm component servos on this controller");
+    return CallbackReturn::FAILURE;
+  }
   link_->servoing = true;
+  link_->servo_owner = this;
   link_lock.unlock();
 
   // The first command is where the arm IS, so nothing jumps when a controller starts.

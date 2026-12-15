@@ -31,6 +31,9 @@ struct SharedLink
   std::mutex mutex;
   DashboardLink link;     // guarded by mutex
   bool servoing = false;  // guarded by mutex
+  // Which arm component servos: only it may say it has stopped. Another arm on the same
+  // controller is not activated while one servos (Codex, on #2). Guarded by mutex.
+  const void * servo_owner = nullptr;
   // A reply that never came, or an error of the arm: unusable, whatever the socket says, until
   // a component is configured again (Codex, on #2). Guarded by mutex.
   bool out_of_step = false;
