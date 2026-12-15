@@ -1,0 +1,48 @@
+# 既定のチェック。ハードウェアも認証情報も要らない。
+#
+# - build-and-test：ros:humble と ros:jazzy のコンテナで（粉砕が両方を使う） inou_nova2s_driver をビルドし、colcon test を走らせる。
+#   test_nova2s_system などは 127.0.0.1 の偽のコントローラ（test/fake_nova2s.cpp）だけを相手にする。
+#   偽物で通ることは、実機の確認にはならない。
+#
+# 長く生きるブランチの守り方（docs/development/git-flow.md の CI）：push のトリガで
+# main・develop・release/*・hotfix/* を見る。
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, develop, "release/**", "hotfix/**"]
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [humble, jazzy]
+    container: ros:${{ matrix.distro }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: src/inou-nova2s-ros2
+      - name: rosdep
+        shell: bash
+        run: |
+          apt-get update
+          rosdep update --rosdistro ${{ matrix.distro }}
+          rosdep install --from-paths src --ignore-src --rosdistro ${{ matrix.distro }} -y
+      - name: build and test
+        shell: bash
+        run: |
+          source /opt/ros/${{ matrix.distro }}/setup.bash
+          colcon build --event-handlers console_direct- --cmake-args -DBUILD_TESTING=ON
+          colcon test --event-handlers console_direct+ --return-code-on-test-failure
+          colcon test-result --verbose
