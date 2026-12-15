@@ -22,14 +22,19 @@ std::shared_ptr<SharedLink> shared_link_for(const std::string & host, std::uint1
 
 bool open_shared_link(
   SharedLink & shared, const std::string & host, std::uint16_t port, int timeout_ms,
-  std::string * why)
+  bool configuring, std::string * why)
 {
-  if (shared.link.connected() && !shared.link.poisoned()) {return true;}
+  if (shared.out_of_step && !configuring) {
+    if (why) {*why = "the command port is out of step (a lost reply or an error); configure again";}
+    return false;
+  }
+  if (!shared.out_of_step && shared.link.connected() && !shared.link.poisoned()) {return true;}
   if (shared.servoing) {
     if (why) {*why = "the arm is servoing on a connection that is not usable; it has to stop first";}
     return false;
   }
   if (!shared.link.connect(host, port, timeout_ms, why)) {return false;}
+  shared.out_of_step = false;
   auto r = shared.link.call("RobotMode()", timeout_ms);
   if (r.outcome != DashboardLink::Outcome::kAnswered || r.reply.error_id != 0) {
     if (why) {

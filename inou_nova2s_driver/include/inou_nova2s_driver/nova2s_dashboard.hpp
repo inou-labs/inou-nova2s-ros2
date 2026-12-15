@@ -14,6 +14,8 @@
 //            request_terminal  for IO: the terminal, 1-based
 //            request_value     for set_output: 0 or 1
 //   state    request_done      the request_seq of the last request that finished
+//            request_busy      the request_seq of the last request refused because another
+//                              had not finished (kept apart, so neither hides the other)
 //            request_result    RequestResult of that request
 //            request_value     what it read: the RobotMode seen after a power request, the
 //                              level of an input or an output
@@ -136,6 +138,11 @@ private:
   Outcome run(const Request & request);
   Outcome power(RequestKind kind, std::unique_lock<std::mutex> & lock);
   Outcome clear_error(std::unique_lock<std::mutex> & lock);
+  // Watches 30004 from `since` for `window_ms`, stopping the arm at the first motion. Every
+  // gap longer than stale_after_ms ends it as not seen.
+  enum class Watch { kStillAtRest, kMovedAndStopSent, kNotSeen };
+  Watch watch_at_rest(std::chrono::steady_clock::time_point since, int window_ms,
+    std::optional<Feedback> * last_seen);
   Outcome io(const Request & request, RequestKind kind);
   bool at_rest(const Feedback & f) const;
   std::optional<FeedbackSample> fresh_sample() const;
@@ -149,7 +156,8 @@ private:
   // Interfaces (doubles, as ros2_control has them).
   double robot_mode_ = 0, enable_status_ = 0, running_status_ = 0, error_status_ = 0,
     collision_state_ = 0, safety_state_ = 0, feedback_age_ms_ = 0;
-  double done_state_ = 0, result_state_ = 0, value_state_ = 0, error_id_state_ = 0;
+  double done_state_ = 0, result_state_ = 0, value_state_ = 0, error_id_state_ = 0,
+    busy_state_ = 0;
   double seq_command_ = 0, kind_command_ = 0, terminal_command_ = 0, value_command_ = 0;
 
   double last_seq_seen_ = 0.0;  // write() only
@@ -160,6 +168,9 @@ private:
   bool running_ = false;            // mutex_
   std::optional<Request> pending_;  // mutex_: the request the worker is to run or runs
   bool busy_ = false;               // mutex_
+  bool accepting_ = false;          // mutex_: active; on_deactivate closes it
+  std::condition_variable idle_;    // busy_ went false
+  double busy_seq_ = 0.0;           // mutex_
   double finished_seq_ = 0.0;       // mutex_
   Outcome finished_;                // mutex_
 };

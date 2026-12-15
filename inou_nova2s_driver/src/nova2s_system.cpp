@@ -59,7 +59,10 @@ void Nova2sSystem::release_link(bool close)
   {
     std::lock_guard<std::mutex> lock(link_->mutex);
     link_->servoing = false;
-    if (close || link_->link.poisoned()) {link_->link.close();}
+    if (close || link_->link.poisoned()) {
+      link_->link.close();
+      link_->out_of_step = true;
+    }
   }
   link_.reset();
 }
@@ -155,7 +158,7 @@ CallbackReturn Nova2sSystem::on_configure(const rclcpp_lifecycle::State &)
     {
       std::lock_guard<std::mutex> lock(link_->mutex);
       opened = open_shared_link(
-        *link_, config_.robot_ip, config_.dashboard_port, config_.connect_timeout_ms, &why);
+        *link_, config_.robot_ip, config_.dashboard_port, config_.connect_timeout_ms, true, &why);
     }
     if (!opened) {
       RCLCPP_ERROR(logger_, "Command port %u: %s", config_.dashboard_port, why.c_str());
@@ -252,7 +255,7 @@ CallbackReturn Nova2sSystem::on_activate(const rclcpp_lifecycle::State &)
       return CallbackReturn::FAILURE;
     }
   }
-  if (!link_->link.connected() || link_->link.poisoned()) {
+  if (link_->out_of_step || !link_->link.connected() || link_->link.poisoned()) {
     RCLCPP_ERROR(logger_, "Not activating: the command port is not usable; configure again");
     return CallbackReturn::FAILURE;
   }

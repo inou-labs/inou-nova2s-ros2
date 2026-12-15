@@ -31,6 +31,9 @@ struct SharedLink
   std::mutex mutex;
   DashboardLink link;     // guarded by mutex
   bool servoing = false;  // guarded by mutex
+  // A reply that never came, or an error of the arm: unusable, whatever the socket says, until
+  // a component is configured again (Codex, on #2). Guarded by mutex.
+  bool out_of_step = false;
 };
 
 // The link for host:port, made on first use and gone when the last holder lets go
@@ -40,10 +43,11 @@ std::shared_ptr<SharedLink> shared_link_for(const std::string & host, std::uint1
 // With `shared.mutex` held: makes `shared.link` a usable connection, reusing the one that is
 // open and in step, or opening a new one and asking RobotMode() (a question that changes
 // nothing) to learn that this is the controller's one client in TCP/IP control mode.
-// Never reconnects while the arm is servoing. False with `why` otherwise.
+// Never reconnects while the arm is servoing. Only `configuring` (a component's on_configure,
+// a person's act) reopens a link that is out of step. False with `why` otherwise.
 bool open_shared_link(
   SharedLink & shared, const std::string & host, std::uint16_t port, int timeout_ms,
-  std::string * why);
+  bool configuring, std::string * why);
 
 }  // namespace inou_nova2s_driver
 

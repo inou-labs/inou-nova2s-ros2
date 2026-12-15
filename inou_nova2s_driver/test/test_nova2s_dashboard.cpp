@@ -264,20 +264,6 @@ TEST_F(DashboardTest, NoAnswerLeavesThePortOutOfStepAndNothingIsResent)
   EXPECT_EQ(fake.count("DI"), 0u);
 }
 
-TEST_F(DashboardTest, ARequestWhileAnotherRunsIsRefusedNotQueued)
-{
-  fake.set_enabled(false);
-  fake.knobs.mode_change_delay_ms = 200;
-  ASSERT_TRUE(bring_up());
-  send(RequestKind::kEnable);
-  const double first = seq;
-  std::this_thread::sleep_for(30ms);
-  auto busy = ask(RequestKind::kReadInput, 1);
-  EXPECT_EQ(busy.result, RequestResult::kBusy);
-  EXPECT_EQ(wait_for(first).result, RequestResult::kDone);
-  EXPECT_EQ(fake.count("DI"), 0u);
-}
-
 TEST_F(DashboardTest, ClearsAnAlarmAndDoesNotEnable)
 {
   fake.raise_alarm();
@@ -315,6 +301,96 @@ TEST_F(DashboardTest, StopsAnArmThatMovesAfterTheClear)
   EXPECT_EQ(fake.count("Stop"), 1u);
   std::this_thread::sleep_for(50ms);
   EXPECT_FALSE(fake.running());
+}
+
+TEST_F(DashboardTest, WatchesFromTheSendingEvenWhenTheClearIsNotAnswered)
+{
+  // A queue the alarm held runs once cleared, and the reply is lost (Codex, on #2).
+  fake.raise_alarm();
+  fake.knobs.clear_starts_motion = true;
+  fake.knobs.swallow_clear = true;
+  ASSERT_TRUE(bring_up());
+  EXPECT_EQ(ask(RequestKind::kClearError).result, RequestResult::kMovedAfterClear);
+  EXPECT_EQ(fake.count("Stop"), 1u);
+  std::this_thread::sleep_for(50ms);
+  EXPECT_FALSE(fake.running());
+}
+
+TEST_F(DashboardTest, AClearNotAnsweredIsNotDone)
+{
+  fake.raise_alarm();
+  fake.knobs.swallow_clear = true;
+  ASSERT_TRUE(bring_up());
+  EXPECT_EQ(ask(RequestKind::kClearError).result, RequestResult::kNoAnswer);
+  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kPortUnusable);
+}
+
+TEST_F(DashboardTest, AStreamThatFallsSilentAfterTheClearIsNotDone)
+{
+  // One good packet, then nothing: not "done" from that one packet (Codex, on #2).
+  fake.raise_alarm();
+  fake.knobs.silence_after_clear_ms = 30;
+  ASSERT_TRUE(bring_up());
+  EXPECT_EQ(ask(RequestKind::kClearError).result, RequestResult::kNoFeedback);
+}
+
+TEST_F(DashboardTest, ABusyRefusalDoesNotHideTheResultOfTheOneThatRuns)
+{
+  fake.set_enabled(false);
+  fake.knobs.mode_change_delay_ms = 200;
+  ASSERT_TRUE(bring_up());
+  send(RequestKind::kEnable);
+  const double first = seq;
+  std::this_thread::sleep_for(30ms);
+  send(RequestKind::kReadInput, 1);
+  const double second = seq;
+  EXPECT_EQ(wait_for(first).result, RequestResult::kDone);
+  EXPECT_EQ(state_of("request_busy"), second);
+  EXPECT_EQ(fake.count("DI"), 0u);  // refused, not queued
+}
+
+TEST_F(DashboardTest, AKindFarOutOfRangeIsInvalidNotUndefined)
+{
+  ASSERT_TRUE(bring_up());
+  ++seq;
+  command("request_kind", 1e30);
+  command("request_seq", seq);
+  cycle();
+  EXPECT_EQ(wait_for(seq).result, RequestResult::kInvalid);
+}
+
+TEST_F(DashboardTest, DeactivatingTakesNothingMoreAndWaitsForWhatRuns)
+{
+  fake.set_enabled(false);
+  fake.knobs.mode_change_delay_ms = 200;
+  ASSERT_TRUE(bring_up());
+  send(RequestKind::kEnable);
+  std::this_thread::sleep_for(30ms);
+  ASSERT_EQ(dashboard->on_deactivate(state), CallbackReturn::SUCCESS);
+  EXPECT_EQ(fake.q_deg()[0], 0.0);
+  cycle();
+  EXPECT_EQ(state_of("request_done"), seq);  // finished before deactivation returned
+  send(RequestKind::kDisable);              // written to an inactive dashboard
+  std::this_thread::sleep_for(100ms);
+  cycle();
+  EXPECT_EQ(fake.count("DisableRobot"), 0u);
+}
+
+TEST_F(DashboardTest, AfterTheArmsErrorTheDashboardDoesNotReopenThePortByItself)
+{
+  ASSERT_TRUE(bring_up());
+  arm = make_arm();
+  ASSERT_EQ(arm->on_configure(state), CallbackReturn::SUCCESS);
+  ASSERT_EQ(arm->on_activate(state), CallbackReturn::SUCCESS);
+  ASSERT_EQ(arm->on_deactivate(state), CallbackReturn::SUCCESS);
+  ASSERT_EQ(arm->on_error(state), CallbackReturn::SUCCESS);  // closes the shared port
+  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kPortUnusable);
+  EXPECT_EQ(fake.count("DI"), 0u);
+  // A person configures the dashboard again: a new connection.
+  ASSERT_EQ(dashboard->on_deactivate(state), CallbackReturn::SUCCESS);
+  ASSERT_EQ(dashboard->on_cleanup(state), CallbackReturn::SUCCESS);
+  ASSERT_TRUE(bring_up());
+  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kDone);
 }
 
 TEST_F(DashboardTest, SetsAnOutputAndReadsItBack)

@@ -39,6 +39,7 @@ DobotStudio Pro、Inou Robot Studio の `nova2s` アダプタ、Dobot の ROS �
   - アラーム解除はアラーム中だけ送る。解除は有効化しない。
 - `RequestControl()` はどこからも送らない。TCP/IP 制御モードにするのは人で、ペンダントで行う。
 - どの文も再送しない。応答が無ければ「送ったかどうか分からない」と答え、その接続は設定し直すまで使わない。
+  腕の ERROR で閉じた接続も同じで、ダッシュボードは自分から開き直さない（どちらかを設定し直すと開く）。
 
 ## ダッシュボードの GPIO
 
@@ -54,12 +55,17 @@ DobotStudio Pro、Inou Robot Studio の `nova2s` アダプタ、Dobot の ROS �
 | state | `request_result` | `RequestResult`（`nova2s_dashboard.hpp`）。1 が完了で、ほかは断った理由・分からない理由 |
 | state | `request_value` | 電源の要求の後に 30004 で見た RobotMode、または読んだ IO の値 |
 | state | `request_error_id` | コントローラが断ったときの ErrorID |
+| state | `request_busy` | 前の要求が終わる前に来たので断った要求の `request_seq`。結果の欄とは別に持つ |
 | state | `robot_mode`・`enable_status`・`running_status`・`error_status`・`collision_state`・`safety_state`・`feedback_age_ms` | 30004 の最新のパケット。`stale_after_ms` より古ければ NaN |
 
 要求の扱い：
-- 要求は1つずつ。前の要求が終わる前に来た要求は待たせず、`busy` で断る。
+- 要求は1つずつ。前の要求が終わる前に来た要求は待たせず、断る（`request_busy`）。
+- ダッシュボードを deactivate すると、それ以後の要求は受けない。受けてまだ始めていない要求は始めない。
+  始めた要求は、終わるまで見届けてから deactivate を返す。
 - 結果は、送った後に 30004 で見た状態で言う。電源の要求は `power_timeout_ms` の間、モードが変わるのを見る。
-  アラーム解除は、その間に腕が動けば直ちに `Stop()` を送る。
+  アラーム解除は、文を送った時点から 30004 を見る（応答を待つのは `reply_timeout_ms` だけ）。その間に腕が
+  動けば、応答が来ていなくても直ちに `Stop()` を送る。見ている間にパケットが `stale_after_ms` より空けば、
+  完了とは言わない。
 - 出力を設定したら `GetDO` で読み返す。
 
 `request_seq` を書いてサービスにするコントローラは、まだ無い（次の PR）。

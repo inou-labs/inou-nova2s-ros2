@@ -22,6 +22,18 @@ constexpr std::uint64_t kInError = static_cast<std::uint64_t>(RobotMode::kError)
 
 bool whole(double v) {return std::isfinite(v) && std::floor(v) == v;}
 
+// 0 unless `v` is exactly one of the request kinds; checked as a double, before any cast
+// (a cast of 1e30 to int is undefined; Codex, on #2).
+int kind_of(double v)
+{
+  if (!whole(v) || v < static_cast<double>(RequestKind::kEnable) ||
+    v > static_cast<double>(RequestKind::kReadInput))
+  {
+    return 0;
+  }
+  return static_cast<int>(v);
+}
+
 bool in_alarm(const Feedback & f)
 {
   return f.error_status != 0 || f.robot_mode == kInError;
@@ -92,6 +104,7 @@ std::vector<hardware_interface::StateInterface> Nova2sDashboard::export_state_in
   out.emplace_back(g, "request_result", &result_state_);
   out.emplace_back(g, "request_value", &value_state_);
   out.emplace_back(g, "request_error_id", &error_id_state_);
+  out.emplace_back(g, "request_busy", &busy_state_);
   return out;
 }
 
@@ -130,7 +143,7 @@ CallbackReturn Nova2sDashboard::on_configure(const rclcpp_lifecycle::State &)
   {
     std::lock_guard<std::mutex> lock(link_->mutex);
     opened = open_shared_link(
-      *link_, config_.robot_ip, config_.dashboard_port, config_.connect_timeout_ms, &why);
+      *link_, config_.robot_ip, config_.dashboard_port, config_.connect_timeout_ms, true, &why);
   }
   if (!opened) {
     RCLCPP_ERROR(logger_, "Command port %u: %s", config_.dashboard_port, why.c_str());
@@ -162,12 +175,20 @@ CallbackReturn Nova2sDashboard::on_cleanup(const rclcpp_lifecycle::State &)
 CallbackReturn Nova2sDashboard::on_activate(const rclcpp_lifecycle::State &)
 {
   // Whatever the command interfaces hold now was not asked of this activation.
-  last_seq_seen_ = std::max(last_seq_seen_, seq_command_);
+  if (std::isfinite(seq_command_)) {last_seq_seen_ = std::max(last_seq_seen_, seq_command_);}
+  std::lock_guard<std::mutex> lock(mutex_);
+  accepting_ = true;
   return CallbackReturn::SUCCESS;
 }
 
 CallbackReturn Nova2sDashboard::on_deactivate(const rclcpp_lifecycle::State &)
 {
+  // Nothing taken from now on, nothing taken but not yet started will start, and what has
+  // started is watched to its end before this returns (Codex, on #2).
+  std::unique_lock<std::mutex> lock(mutex_);
+  accepting_ = false;
+  pending_.reset();
+  idle_.wait(lock, [this] {return !busy_;});
   return CallbackReturn::SUCCESS;
 }
 
@@ -192,6 +213,8 @@ void Nova2sDashboard::end_worker()
   {
     std::lock_guard<std::mutex> lock(mutex_);
     running_ = false;
+    accepting_ = false;
+    pending_.reset();
   }
   wake_.notify_all();
   if (worker_.joinable()) {worker_.join();}
@@ -220,6 +243,7 @@ return_type Nova2sDashboard::read(const rclcpp::Time &, const rclcpp::Duration &
   result_state_ = static_cast<double>(finished_.result);
   value_state_ = finished_.value;
   error_id_state_ = finished_.error_id;
+  busy_state_ = busy_seq_;
   return return_type::OK;
 }
 
@@ -228,14 +252,14 @@ return_type Nova2sDashboard::write(const rclcpp::Time &, const rclcpp::Duration 
   const double seq = seq_command_;
   if (!whole(seq) || seq <= last_seq_seen_) {return return_type::OK;}
   last_seq_seen_ = seq;
-  Request r{seq, whole(kind_command_) ? static_cast<int>(kind_command_) : 0, terminal_command_,
-    value_command_};
+  Request r{seq, kind_of(kind_command_), terminal_command_, value_command_};
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!accepting_) {return return_type::OK;}
     if (busy_ || pending_) {
       // Not queued: a request that waits behind another would run on a state nobody judged.
-      finished_seq_ = seq;
-      finished_ = Outcome{RequestResult::kBusy, kNan, 0};
+      // Said apart from the results, so the one that runs is not hidden (Codex, on #2).
+      busy_seq_ = seq;
       return return_type::OK;
     }
     pending_ = r;
@@ -266,6 +290,7 @@ void Nova2sDashboard::worker_loop()
       finished_seq_ = request.seq;
       finished_ = outcome;
     }
+    idle_.notify_all();
   }
 }
 
@@ -286,36 +311,35 @@ std::optional<FeedbackSample> Nova2sDashboard::fresh_sample() const
 
 Nova2sDashboard::Outcome Nova2sDashboard::run(const Request & request)
 {
+  if (request.kind == 0) {return {RequestResult::kInvalid, kNan, 0};}
   const auto kind = static_cast<RequestKind>(request.kind);
-  if (request.kind < static_cast<int>(RequestKind::kEnable) ||
-    request.kind > static_cast<int>(RequestKind::kReadInput))
-  {
-    return {RequestResult::kInvalid, kNan, 0};
-  }
   // Held to the last reading: the arm cannot activate in the middle of a request.
   std::unique_lock<std::mutex> lock(link_->mutex);
   if (link_->servoing) {return {RequestResult::kArmServoing, kNan, 0};}
   // Out of step after a reply that never came: the sentence may still run, and the next reply
   // could be its. Not reopened here; configuring a component again opens a new connection.
-  if (link_->link.connected() && link_->link.poisoned()) {
-    return {RequestResult::kPortUnusable, kNan, 0};
-  }
   std::string why;
   if (!open_shared_link(
-      *link_, config_.robot_ip, config_.dashboard_port, config_.connect_timeout_ms, &why))
+      *link_, config_.robot_ip, config_.dashboard_port, config_.connect_timeout_ms, false, &why))
   {
     RCLCPP_ERROR(logger_, "Command port %u: %s", config_.dashboard_port, why.c_str());
     return {RequestResult::kPortUnusable, kNan, 0};
   }
+  Outcome out;
   switch (kind) {
     case RequestKind::kEnable:
     case RequestKind::kDisable:
-      return power(kind, lock);
+      out = power(kind, lock);
+      break;
     case RequestKind::kClearError:
-      return clear_error(lock);
+      out = clear_error(lock);
+      break;
     default:
-      return io(request, kind);
+      out = io(request, kind);
+      break;
   }
+  if (link_->link.poisoned() || !link_->link.connected()) {link_->out_of_step = true;}
+  return out;
 }
 
 Nova2sDashboard::Outcome Nova2sDashboard::power(
@@ -351,15 +375,37 @@ Nova2sDashboard::Outcome Nova2sDashboard::power(
   auto last = Clock::now();
   double seen = kNan;
   while (Clock::now() < deadline) {
-    const int left = static_cast<int>(
-      std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count());
-    auto p = feedback_.wait_newer(last, std::max(left, 1));
-    if (!p) {break;}
+    auto p = feedback_.wait_newer(last, config_.stale_after_ms);
+    if (!p) {return {RequestResult::kNoFeedback, seen, 0};}
     last = p->received_at;
     seen = static_cast<double>(p->feedback.robot_mode);
     if (p->feedback.robot_mode == wanted) {return {RequestResult::kDone, seen, 0};}
   }
   return {RequestResult::kNotReached, seen, 0};
+}
+
+Nova2sDashboard::Watch Nova2sDashboard::watch_at_rest(
+  Clock::time_point since, int window_ms, std::optional<Feedback> * last_seen)
+{
+  const auto deadline = since + std::chrono::milliseconds(window_ms);
+  auto last = since;
+  while (Clock::now() < deadline) {
+    // Each packet within stale_after_ms of the one before, or the watch has a gap in it.
+    auto p = feedback_.wait_newer(last, config_.stale_after_ms);
+    if (!p) {return Watch::kNotSeen;}
+    last = p->received_at;
+    *last_seen = p->feedback;
+    if (!at_rest(p->feedback)) {
+      // On a poisoned link Stop() is still the one sentence that goes out (dashboard_link.hpp).
+      auto stop = link_->link.call("Stop()", config_.reply_timeout_ms);
+      RCLCPP_ERROR(
+        logger_, "The arm moved after ClearError(); Stop() %s. Look at the arm.",
+        stop.outcome == DashboardLink::Outcome::kAnswered && stop.reply.error_id == 0 ?
+        "was accepted" : "was NOT accepted");
+      return Watch::kMovedAndStopSent;
+    }
+  }
+  return Watch::kStillAtRest;
 }
 
 Nova2sDashboard::Outcome Nova2sDashboard::clear_error(std::unique_lock<std::mutex> &)
@@ -372,40 +418,28 @@ Nova2sDashboard::Outcome Nova2sDashboard::clear_error(std::unique_lock<std::mute
   if (!at_rest(s->feedback)) {return {RequestResult::kMoving, kNan, 0};}
 
   RCLCPP_WARN(logger_, "Sending ClearError(), as asked. It does not enable the arm.");
-  auto r = link_->link.call("ClearError()", config_.power_timeout_ms);
+  // The watch starts when the sentence goes out, not when its reply comes: a queue the alarm
+  // held may run as soon as it is cleared, and the reply may be late or lost (Codex, on #2).
+  // The reply is waited for only reply_timeout_ms, the longest the arm goes unwatched.
+  const auto sent_at = Clock::now();
+  auto r = link_->link.call("ClearError()", config_.reply_timeout_ms);
+  if (r.outcome == DashboardLink::Outcome::kNotConnected) {
+    return {RequestResult::kPortUnusable, kNan, 0};
+  }
+  std::optional<Feedback> seen;
+  const auto watched = watch_at_rest(sent_at, config_.power_timeout_ms, &seen);
+  const double mode = seen ? static_cast<double>(seen->robot_mode) : kNan;
+  if (watched == Watch::kMovedAndStopSent) {return {RequestResult::kMovedAfterClear, mode, 0};}
   if (r.outcome != DashboardLink::Outcome::kAnswered) {
     RCLCPP_ERROR(logger_, "ClearError(): %s", outcome_name(r.outcome).c_str());
-    return {RequestResult::kNoAnswer, kNan, 0};
+    return {RequestResult::kNoAnswer, mode, 0};
   }
+  if (watched == Watch::kNotSeen) {return {RequestResult::kNoFeedback, mode, 0};}
   if (r.reply.error_id != 0) {
-    return {RequestResult::kControllerRefused, kNan, r.reply.error_id};
+    return {RequestResult::kControllerRefused, mode, r.reply.error_id};
   }
-  // Watch the whole window: whatever raised the alarm may be why the arm is where it is, and
-  // a queue the alarm held may run once it is cleared. Any motion is stopped at once.
-  const auto deadline = Clock::now() + std::chrono::milliseconds(config_.power_timeout_ms);
-  auto last = Clock::now();
-  std::optional<Feedback> seen;
-  while (Clock::now() < deadline) {
-    const int left = static_cast<int>(
-      std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count());
-    auto p = feedback_.wait_newer(last, std::max(left, 1));
-    if (!p) {break;}
-    last = p->received_at;
-    seen = p->feedback;
-    if (!at_rest(p->feedback)) {
-      auto stop = link_->link.call("Stop()", config_.reply_timeout_ms);
-      RCLCPP_ERROR(
-        logger_, "The arm moved after ClearError(); Stop() %s. Look at the arm.",
-        stop.outcome == DashboardLink::Outcome::kAnswered && stop.reply.error_id == 0 ?
-        "was accepted" : "was NOT accepted");
-      return {RequestResult::kMovedAfterClear, static_cast<double>(p->feedback.robot_mode), 0};
-    }
-  }
-  if (!seen) {return {RequestResult::kNoFeedback, kNan, 0};}
-  if (in_alarm(*seen)) {
-    return {RequestResult::kStillInAlarm, static_cast<double>(seen->robot_mode), 0};
-  }
-  return {RequestResult::kDone, static_cast<double>(seen->robot_mode), 0};
+  if (in_alarm(*seen)) {return {RequestResult::kStillInAlarm, mode, 0};}
+  return {RequestResult::kDone, mode, 0};
 }
 
 Nova2sDashboard::Outcome Nova2sDashboard::io(const Request & request, RequestKind kind)

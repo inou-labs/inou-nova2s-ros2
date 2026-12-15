@@ -44,6 +44,8 @@ public:
     std::atomic<bool> clear_starts_motion{false}; // ClearError() resumes a queued motion
     std::atomic<bool> do_readback_wrong{false};   // GetDO() answers the other value
     std::atomic<int> mode_change_delay_ms{0};     // EnableRobot()/DisableRobot() take effect this late
+    std::atomic<bool> swallow_clear{false};       // run ClearError() but never answer
+    std::atomic<int> silence_after_clear_ms{-1};  // 30004 goes quiet this long after ClearError()
   };
 
   explicit FakeNova2s(std::uint16_t dashboard_port = 0, std::uint16_t feedback_port = 0);
@@ -103,6 +105,7 @@ private:
   bool enabled_ = true;
   std::chrono::steady_clock::time_point enabled_changes_at_{};
   bool enabled_next_ = true;
+  std::chrono::steady_clock::time_point silent_from_ = std::chrono::steady_clock::time_point::max();
   std::array<bool, 17> outputs_{};  // 1-based
   std::array<bool, 17> inputs_{};
   int servoj_answered_ = 0;

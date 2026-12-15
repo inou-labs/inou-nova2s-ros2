@@ -229,6 +229,14 @@ std::string FakeNova2s::answer(const std::string & sentence, bool * reply)
       target[0] += 5.0;
       queue_.push_back(Segment{next_id_++, target, 1.0});
     }
+    if (knobs.silence_after_clear_ms >= 0) {
+      silent_from_ = std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(knobs.silence_after_clear_ms.load());
+    }
+    if (knobs.swallow_clear) {
+      *reply = false;
+      return "";
+    }
     return "0,{},ClearError();";
   }
   auto terminal_of = [&](const std::string & s, std::size_t at) -> int {
@@ -305,6 +313,10 @@ void FakeNova2s::accept_feedback()
     next += std::chrono::milliseconds(8);
     std::this_thread::sleep_until(next);
     if (knobs.feedback_paused) {continue;}
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (std::chrono::steady_clock::now() >= silent_from_) {continue;}
+    }
     Feedback f;
     std::vector<int> clients;
     {
