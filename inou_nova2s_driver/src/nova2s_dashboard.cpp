@@ -178,7 +178,11 @@ CallbackReturn Nova2sDashboard::on_cleanup(const rclcpp_lifecycle::State &)
 CallbackReturn Nova2sDashboard::on_activate(const rclcpp_lifecycle::State &)
 {
   // Whatever the command interfaces hold now was not asked of this activation.
-  if (std::isfinite(seq_command_)) {last_seq_seen_ = std::max(last_seq_seen_, seq_command_);}
+  // Only a number write() would have taken (Codex, on #2, round 6): one beyond 2^53 - 1 left
+  // in the command interface would otherwise refuse every request after it.
+  if (whole(seq_command_) && seq_command_ <= kLargestSeq) {
+    last_seq_seen_ = std::max(last_seq_seen_, seq_command_);
+  }
   std::lock_guard<std::mutex> lock(mutex_);
   accepting_ = true;
   return CallbackReturn::SUCCESS;
@@ -429,16 +433,26 @@ Nova2sDashboard::Watch Nova2sDashboard::watch_at_rest(
         "was accepted" : "was NOT accepted");
       return Watch::kMovedAndStopSent;
     };
+  std::optional<FeedbackReader::SinceMark> in_window;  // the last look taken before the deadline
   while (true) {
+    const bool past = Clock::now() >= deadline;
     auto seen = feedback_.since_mark();
-    *last_seen = seen.last;
-    if (seen.moved) {return stop_it();}
-    if (seen.longest_gap_ms > config_.stale_after_ms) {return Watch::kNotSeen;}
-    if (Clock::now() >= deadline) {
-      // Never "at rest" from no packet at all, nor from packets that all came before the
-      // reply (Codex, on #2, rounds 3 and 5): at least one after it, within the window.
-      return seen.packets > 0 && seen.last_at >= answered_at ? Watch::kStillAtRest : Watch::kNotSeen;
+    if (seen.moved) {  // motion counts whenever it is seen
+      *last_seen = seen.last;
+      return stop_it();
     }
+    if (seen.longest_gap_ms > config_.stale_after_ms) {return Watch::kNotSeen;}
+    if (past) {
+      // Said from a look taken within the window only, never from a packet that came after
+      // it (Codex, on #2, round 6), and never from no packet, nor from packets that all came
+      // before the reply (rounds 3 and 5).
+      if (!in_window) {return Watch::kNotSeen;}
+      *last_seen = in_window->last;
+      return in_window->packets > 0 && in_window->last_at >= answered_at &&
+             in_window->last_at <= deadline ? Watch::kStillAtRest : Watch::kNotSeen;
+    }
+    *last_seen = seen.last;
+    in_window = seen;
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
 }

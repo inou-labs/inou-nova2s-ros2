@@ -607,6 +607,11 @@ TEST_F(DashboardTest, ASeqBeyondWhatADoubleCountsIsIgnored)
   cycle();
   EXPECT_EQ(fake.count("DI"), 0u);
   EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kDone);  // still counts on
+  // And across a deactivation with it still in the command interface (round 6).
+  command("request_seq", 1e30);
+  ASSERT_EQ(dashboard->on_deactivate(state), CallbackReturn::SUCCESS);
+  ASSERT_EQ(dashboard->on_activate(state), CallbackReturn::SUCCESS);
+  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kDone);
 }
 
 TEST(DashboardConfig, HasNoDefaultForTheTerminalCounts)
