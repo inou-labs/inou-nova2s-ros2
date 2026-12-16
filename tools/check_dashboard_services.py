@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""End to end, against the FAKE controller only: ros2_control_node with the arm
+(Nova2sSystem) and the dashboard (Nova2sDashboard) on one shared 29999, and the dashboard
+controller's services. Run by tools/check-dashboard-services.sh inside a container with no
+network. Exits 0 only when every step said what it should.
+
+Never point this at a real arm: it sends EnableRobot()/DisableRobot()/DOInstant().
+"""
+import math
+import sys
+import time
+
+import rclpy
+from controller_manager_msgs.srv import SetHardwareComponentState
+from inou_nova2s_msgs.msg import DashboardResult, SafetyState
+from inou_nova2s_msgs.srv import Power, ReadSignal, SetOutput
+from lifecycle_msgs.msg import State
+from rclpy.node import Node
+
+CONTROLLER = "/nova2s_dashboard_controller"
+
+
+class Check(Node):
+    def __init__(self):
+        super().__init__("check_dashboard_services")
+        self.safety = None
+        self.create_subscription(SafetyState, CONTROLLER + "/safety_state", self._on_safety, 10)
+        self.failures = []
+
+    def _on_safety(self, msg):
+        self.safety = msg
+
+    def call(self, srv_type, name, request, timeout_s=10.0):
+        client = self.create_client(srv_type, name)
+        if not client.wait_for_service(timeout_sec=timeout_s):
+            raise RuntimeError(f"{name} is not offered")
+        future = client.call_async(request)
+        rclpy.spin_until_future_complete(self, future, timeout_sec=timeout_s)
+        if not future.done():
+            raise RuntimeError(f"{name} did not answer")
+        return future.result()
+
+    def expect(self, what, result, code):
+        ok = result.code == code
+        print(f"{'ok  ' if ok else 'FAIL'} {what}: {result.code} ({result.meaning}) value={result.value}")
+        if not ok:
+            self.failures.append(what)
+
+    def power(self, which):
+        return self.call(Power, f"{CONTROLLER}/{which}", Power.Request()).result
+
+    def arm(self, active):
+        req = SetHardwareComponentState.Request()
+        req.name = "nova2s"
+        req.target_state.id = State.PRIMARY_STATE_ACTIVE if active else State.PRIMARY_STATE_INACTIVE
+        req.target_state.label = "active" if active else "inactive"
+        r = self.call(SetHardwareComponentState, "/controller_manager/set_hardware_component_state", req)
+        return r.ok
+
+
+def main():
+    rclpy.init()
+    node = Check()
+    try:
+        deadline = time.monotonic() + 15.0
+        while node.safety is None and time.monotonic() < deadline:
+            rclpy.spin_once(node, timeout_sec=0.1)
+        if node.safety is None:
+            node.failures.append("safety_state was never published")
+        else:
+            s = node.safety
+            print(f"safety_state: fresh={s.fresh} mode={s.robot_mode} raw={s.safety_state_raw} "
+                  f"readable={s.readable} protective_stop={s.protective_stop}")
+            if not (s.fresh and s.readable and not s.protective_stop and s.robot_mode == 5):
+                node.failures.append("safety_state did not say a fresh, enabled, unstopped arm")
+
+        # The arm starts inactive: the dashboard may speak.
+        node.expect("disable", node.power("disable"), DashboardResult.DONE)
+        node.expect("disable again (not from ENABLE)", node.power("disable"), DashboardResult.WRONG_STATE)
+        node.expect("clear with no alarm", node.power("clear_error"), DashboardResult.WRONG_STATE)
+        activated = node.arm(True)
+        print(f"{'ok  ' if not activated else 'FAIL'} activating a disabled arm is refused: {not activated}")
+        if activated:
+            node.failures.append("a disabled arm was activated")
+        node.expect("enable", node.power("enable"), DashboardResult.DONE)
+
+        req = SetOutput.Request(terminal=2, level=True)
+        node.expect("set_output 2 on", node.call(SetOutput, CONTROLLER + "/set_output", req).result,
+                    DashboardResult.DONE)
+        r = node.call(ReadSignal, CONTROLLER + "/read_output", ReadSignal.Request(terminal=2)).result
+        node.expect("read_output 2", r, DashboardResult.DONE)
+        if r.value != 1.0:
+            node.failures.append("read_output 2 did not read 1")
+        node.expect("read_input 9 (outside the cell's 8)",
+                    node.call(ReadSignal, CONTROLLER + "/read_input", ReadSignal.Request(terminal=9)).result,
+                    DashboardResult.INVALID)
+
+        # The arm servoing: the dashboard sends nothing.
+        ok = node.arm(True)
+        print(f"{'ok  ' if ok else 'FAIL'} activating the enabled arm: {ok}")
+        if not ok:
+            node.failures.append("the enabled arm did not activate")
+        node.expect("disable while servoing", node.power("disable"), DashboardResult.ARM_SERVOING)
+        node.expect("read_input while servoing",
+                    node.call(ReadSignal, CONTROLLER + "/read_input", ReadSignal.Request(terminal=1)).result,
+                    DashboardResult.ARM_SERVOING)
+        ok = node.arm(False)
+        print(f"{'ok  ' if ok else 'FAIL'} deactivating the arm: {ok}")
+        node.expect("disable after the arm stopped", node.power("disable"), DashboardResult.DONE)
+    except Exception as e:  # noqa: BLE001 - the check reports, never hides
+        node.failures.append(str(e))
+    print("FAILURES: " + ", ".join(node.failures) if node.failures else "ALL OK")
+    node.destroy_node()
+    rclpy.shutdown()
+    return 1 if node.failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

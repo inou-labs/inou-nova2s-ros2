@@ -1,0 +1,5 @@
+# DOInstant(terminal, level), only while the arm is at rest, then read back with GetDO.
+uint16 terminal
+bool level
+---
+DashboardResult result

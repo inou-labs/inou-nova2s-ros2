@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# End-to-end check of the dashboard (hardware + controller + services) against the FAKE
+# controller, with a ros2_control_node. Runs only where there is no network but loopback, so
+# it cannot reach a real arm (EnableRobot()/DisableRobot()/DOInstant() are sent).
+#
+#   (in a built workspace)  tools/check-dashboard-services.sh <workspace>
+set -euo pipefail
+
+WS="${1:?usage: $0 <colcon workspace with inou_nova2s_driver built with BUILD_TESTING=ON>}"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Every address it uses is 127.0.0.1 (dashboard_check_description.py), where no arm can be.
+# Beyond that, it runs only with no network but loopback, except on CI (GitHub's runner,
+# which has no route to a cell). Fails closed: unreadable is refused.
+if [[ "${CI:-}" != "true" ]]; then
+  if [[ ! -d /sys/class/net ]] || ls /sys/class/net | grep -v -x lo | grep -q .; then
+    echo "refusing: this machine has a network besides loopback (run it in docker --network none)" >&2
+    exit 2
+  fi
+fi
+
+set +u
+# shellcheck disable=SC1091
+source "${WS}/install/setup.bash"
+set -u
+
+DP=39999
+FP=40004
+WORK="$(mktemp -d)"
+cleanup() {
+  for pid in ${PIDS:-}; do kill "${pid}" 2>/dev/null || true; done
+  wait 2>/dev/null || true
+  rm -rf "${WORK}"
+}
+trap cleanup EXIT
+PIDS=""
+
+"${WS}/build/inou_nova2s_driver/fake_nova2s_server" "${DP}" "${FP}" > "${WORK}/fake.log" 2>&1 &
+PIDS="$PIDS $!"
+sleep 0.5
+
+python3 "${HERE}/dashboard_check_description.py" "${DP}" "${FP}" > "${WORK}/robot.urdf"
+cat > "${WORK}/controllers.yaml" <<YAML
+controller_manager:
+  ros__parameters:
+    update_rate: 125
+    hardware_components_initial_state:
+      inactive: [nova2s]
+    nova2s_dashboard_controller:
+      type: inou_nova2s_controllers/DashboardController
+nova2s_dashboard_controller:
+  ros__parameters:
+    dashboard: nova2s_dashboard
+    answer_timeout_s: 5.0
+    safety_state_rate_hz: 10.0
+YAML
+
+# The controller manager takes the description from the robot_description topic.
+ros2 run robot_state_publisher robot_state_publisher --ros-args \
+  -p robot_description:="$(cat "${WORK}/robot.urdf")" > "${WORK}/rsp.log" 2>&1 &
+PIDS="$PIDS $!"
+ros2 run controller_manager ros2_control_node --ros-args \
+  --params-file "${WORK}/controllers.yaml" > "${WORK}/cm.log" 2>&1 &
+PIDS="$PIDS $!"
+sleep 2
+if ! timeout 60 ros2 run controller_manager spawner nova2s_dashboard_controller \
+  --controller-manager /controller_manager > "${WORK}/spawner.log" 2>&1; then
+  echo "spawner failed:"; cat "${WORK}/spawner.log"; tail -40 "${WORK}/cm.log"; exit 1
+fi
+
+status=0
+timeout 120 python3 "${HERE}/check_dashboard_services.py" || status=$?
+echo "--- fake controller saw:"
+grep -v "ServoJ" "${WORK}/fake.log" || true
+if [[ ${status} -ne 0 ]]; then
+  echo "--- controller manager log (tail):"
+  tail -40 "${WORK}/cm.log"
+fi
+exit "${status}"
