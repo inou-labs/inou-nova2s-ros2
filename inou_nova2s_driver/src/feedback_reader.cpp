@@ -73,6 +73,10 @@ void FeedbackReader::run()
   // on #2 and #3 together, rounds 2 and 3). The bound is stale_after_ms, the freshness the
   // callers ask for.
   auto last_returned = std::chrono::steady_clock::now();
+  // When the first byte still in `buffer` arrived. A packet whose beginning came more than
+  // held_up_after_ before its end is old by the time it is whole: history only, never latest()
+  // nor the watch's `last` (Codex, on #2 and #3 together, round 4).
+  auto partial_since = last_returned;
   while (running_) {
     {
       // All read so far is counted: whatever comes next is read from now on.
@@ -98,7 +102,9 @@ void FeedbackReader::run()
     // returned: a backlog read after a stall keeps its gap (Codex, on #2, round 10).
     std::optional<Feedback> newest;
     std::string why;
+    std::size_t just_read = 0;
     auto consume = [&](std::chrono::steady_clock::time_point arrived) {
+        if (buffer.size() == just_read) {partial_since = arrived;}
         while (true) {
           auto start = find_feedback(buffer.data(), buffer.size());
           if (start < 0) {
@@ -112,12 +118,15 @@ void FeedbackReader::run()
           auto decoded = decode_feedback(buffer.data() + start, buffer.size() - start, &why);
           buffer.erase(
             buffer.begin(), buffer.begin() + start + static_cast<std::ptrdiff_t>(kFeedbackBytes));
+          const bool spread_out = arrived - partial_since > held_up_after_;
+          // What is left came in this read, after the packet's end.
+          partial_since = arrived;
           std::lock_guard<std::mutex> lock(mutex_);
           if (!decoded) {
             problem_ = why;
             continue;
           }
-          newest = decoded;
+          if (!spread_out) {newest = decoded;}
           // Content, count, time and gap together, and only packets read within the window.
           if (marking_ && arrived <= window_end_) {
             bool moving = decoded->running_status != 0;
@@ -125,16 +134,20 @@ void FeedbackReader::run()
               if (!(std::fabs(v) < mark_threshold_deg_s_)) {moving = true;}
             }
             since_mark_.moved = since_mark_.moved || moving;
-            ++since_mark_.packets;
-            since_mark_.last = *decoded;
-            since_mark_.last_at = arrived;
+            if (!spread_out) {
+              ++since_mark_.packets;
+              since_mark_.last = *decoded;
+              since_mark_.last_at = arrived;
+            }
             since_mark_.longest_gap_ms = std::max(
               since_mark_.longest_gap_ms,
               std::chrono::duration<double, std::milli>(arrived - last_arrival_).count());
-            last_arrival_ = arrived;
+            // An old packet does not end a silence.
+            if (!spread_out) {last_arrival_ = arrived;}
           }
         }
       };
+    just_read = n;
     buffer.insert(buffer.end(), chunk, chunk + n);
     consume(std::chrono::steady_clock::now());
     // DRAIN what is already waiting before believing anything. After this thread was late
@@ -145,6 +158,7 @@ void FeedbackReader::run()
       std::size_t more = 0;
       auto drained = socket_.receive(chunk, sizeof(chunk), &more, 0);
       if (drained != TcpSocket::Io::kOk) {break;}
+      just_read = more;
       buffer.insert(buffer.end(), chunk, chunk + more);
       consume(std::chrono::steady_clock::now());
     }
