@@ -135,8 +135,6 @@ std::optional<DriverConfig> parse_config(
     if (auto v = hw.number("at_rest_below_deg_s", 0.001, 10.0)) {c.at_rest_below_deg_s = *v;}
     if (auto v = hw.integer("reply_timeout_ms", 1, 1000)) {c.reply_timeout_ms = *v;}
     if (auto v = hw.integer("stop_timeout_ms", 100, 10000)) {c.stop_timeout_ms = *v;}
-    if (auto v = hw.text("joint_map_checked_by")) {c.joint_map_checked_by = *v;}
-    if (auto v = hw.text("limits_checked_by")) {c.limits_checked_by = *v;}
   }
   if (!hw.problem.empty()) {return refuse(hw.problem);}
 

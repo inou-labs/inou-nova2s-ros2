@@ -48,9 +48,6 @@ struct DriverConfig
   int stop_timeout_ms = 0;          // how long Stop() and the stopping are watched
   int connect_timeout_ms = 0;
 
-  std::string joint_map_checked_by;   // who moved each joint and saw the mapping hold
-  std::string limits_checked_by;      // who chose the period, the velocity and the timeouts
-
   std::array<JointMap, 6> joints{};   // in URDF joint order (the <joint> tags' order)
 };
 

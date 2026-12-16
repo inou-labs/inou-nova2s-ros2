@@ -30,8 +30,6 @@ inline ParamMap commanding_params(int dashboard_port, int feedback_port)
     {"stale_after_ms", "50"},
     {"stop_timeout_ms", "1000"},
     {"connect_timeout_ms", "2000"},
-    {"joint_map_checked_by", "test"},
-    {"limits_checked_by", "test"},
   };
 }
 

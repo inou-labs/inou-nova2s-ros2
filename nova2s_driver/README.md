@@ -108,10 +108,9 @@ ros2 launch grinding_arm_server_bridge nova2s_with_arm_server.launch.py \
   use_mock_hardware:=false hardware_file:=$HOME/.config/nova2s/nova2s_hardware.yaml
 ```
 
-指令するには、設定ファイルに次のことをする。
+指令するには、設定ファイルを `read_only: false` にする。
 
-- `read_only: false` にする。
-- `joint_map_checked_by` と `limits_checked_by` に、確かめた人の名前を書く。
+既知の限界：ドライバは、関節の対応・可動範囲・周期・待ち時間を人が確かめたかを知らない。`read_only: false` にすれば、雛形の提案値（実機で確かめていない）のままでも指令する。確かめた人の名前を書く欄（`joint_map_checked_by`・`limits_checked_by`）は、2026-12-17 のユーザー決定（まだ初期検証なので人の記名は外し、要るときに足す）で外した。値の範囲の検査と `FILL_IN` を断ることは残っている。
 
 設定ファイルの項目はすべて雛形にコメントがある。ドライバには、ポート番号以外の既定値が無い。
 

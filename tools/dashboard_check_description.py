@@ -8,8 +8,7 @@ common = {"robot_ip": "127.0.0.1", "dashboard_port": dp, "feedback_port": fp,
           "connect_timeout_ms": "2000", "stale_after_ms": "50"}
 arm = dict(common, read_only="false", servo_period_ms="40", servo_aheadtime="50", servo_gain="500",
            max_queued_servo="2", max_joint_velocity_deg_s="30", at_rest_below_deg_s="0.5",
-           reply_timeout_ms="40", stop_timeout_ms="1000", joint_map_checked_by="test (fake)",
-           limits_checked_by="test (fake)")
+           reply_timeout_ms="40", stop_timeout_ms="1000")
 dash = dict(common, reply_timeout_ms="200", power_timeout_ms="1000", at_rest_below_deg_s="0.5",
             outputs="8", inputs="8")
 
