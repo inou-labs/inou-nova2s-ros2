@@ -82,55 +82,59 @@ void FeedbackReader::run()
       connected_ = false;
       return;
     }
+    // Packets are counted chunk by chunk, each stamped when the read that completed it
+    // returned: a backlog read after a stall keeps its gap (Codex, on #2, round 10).
+    std::optional<Feedback> newest;
+    std::string why;
+    auto consume = [&](std::chrono::steady_clock::time_point arrived) {
+        while (true) {
+          auto start = find_feedback(buffer.data(), buffer.size());
+          if (start < 0) {
+            // Keep a tail that may be the beginning of a packet.
+            if (buffer.size() > kFeedbackBytes) {
+              buffer.erase(
+                buffer.begin(), buffer.end() - static_cast<std::ptrdiff_t>(kFeedbackBytes));
+            }
+            return;
+          }
+          auto decoded = decode_feedback(buffer.data() + start, buffer.size() - start, &why);
+          buffer.erase(
+            buffer.begin(), buffer.begin() + start + static_cast<std::ptrdiff_t>(kFeedbackBytes));
+          std::lock_guard<std::mutex> lock(mutex_);
+          if (!decoded) {
+            problem_ = why;
+            continue;
+          }
+          newest = decoded;
+          // Content, count, time and gap together, and only packets read within the window.
+          if (marking_ && arrived <= window_end_) {
+            bool moving = decoded->running_status != 0;
+            for (double v : decoded->qd_actual_deg_s) {
+              if (!(std::fabs(v) < mark_threshold_deg_s_)) {moving = true;}
+            }
+            since_mark_.moved = since_mark_.moved || moving;
+            ++since_mark_.packets;
+            since_mark_.last = *decoded;
+            since_mark_.last_at = arrived;
+            since_mark_.longest_gap_ms = std::max(
+              since_mark_.longest_gap_ms,
+              std::chrono::duration<double, std::milli>(arrived - last_arrival_).count());
+            last_arrival_ = arrived;
+          }
+        }
+      };
     buffer.insert(buffer.end(), chunk, chunk + n);
-    // When these bytes were read: what the watch since mark() goes by (Codex, on #2, round 8).
-    const auto arrived = std::chrono::steady_clock::now();
+    consume(std::chrono::steady_clock::now());
     // DRAIN what is already waiting before believing anything. After this thread was late
     // (scheduling, a busy machine) the socket holds a backlog, and its oldest packets would
     // otherwise be stamped "now" and read as the arm's present state (Codex, on #3).
+    // Only the newest whole packet becomes latest(); anything older is history.
     while (true) {
       std::size_t more = 0;
       auto drained = socket_.receive(chunk, sizeof(chunk), &more, 0);
       if (drained != TcpSocket::Io::kOk) {break;}
       buffer.insert(buffer.end(), chunk, chunk + more);
-    }
-    // Keep only the newest whole packet; anything older is history.
-    std::optional<Feedback> newest;
-    std::string why;
-    while (true) {
-      auto start = find_feedback(buffer.data(), buffer.size());
-      if (start < 0) {
-        // Keep a tail that may be the beginning of a packet.
-        if (buffer.size() > kFeedbackBytes) {
-          buffer.erase(buffer.begin(), buffer.end() - static_cast<std::ptrdiff_t>(kFeedbackBytes));
-        }
-        break;
-      }
-      auto decoded = decode_feedback(buffer.data() + start, buffer.size() - start, &why);
-      buffer.erase(
-        buffer.begin(), buffer.begin() + start + static_cast<std::ptrdiff_t>(kFeedbackBytes));
-      if (decoded) {
-        newest = decoded;
-        std::lock_guard<std::mutex> lock(mutex_);
-        // Content, count, time and gap together, and only packets read within the window.
-        if (marking_ && arrived <= window_end_) {
-          bool moving = decoded->running_status != 0;
-          for (double v : decoded->qd_actual_deg_s) {
-            if (!(std::fabs(v) < mark_threshold_deg_s_)) {moving = true;}
-          }
-          since_mark_.moved = since_mark_.moved || moving;
-          ++since_mark_.packets;
-          since_mark_.last = *decoded;
-          since_mark_.last_at = arrived;
-          since_mark_.longest_gap_ms = std::max(
-            since_mark_.longest_gap_ms,
-            std::chrono::duration<double, std::milli>(arrived - last_arrival_).count());
-          last_arrival_ = arrived;
-        }
-      } else {
-        std::lock_guard<std::mutex> lock(mutex_);
-        problem_ = why;
-      }
+      consume(std::chrono::steady_clock::now());
     }
     if (newest) {
       std::lock_guard<std::mutex> lock(mutex_);

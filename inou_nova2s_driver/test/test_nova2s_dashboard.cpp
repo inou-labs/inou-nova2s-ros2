@@ -255,15 +255,16 @@ TEST_F(DashboardTest, TakenButNotSeenIsNotDone)
   EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kDone);
 }
 
-TEST_F(DashboardTest, NoAnswerLeavesThePortOutOfStepAndNothingIsResent)
+TEST_F(DashboardTest, NoAnswerIsSaidAndNothingIsResent)
 {
   fake.set_enabled(false);
   fake.knobs.swallow_power = true;
   ASSERT_TRUE(bring_up());
   EXPECT_EQ(ask(RequestKind::kEnable).result, RequestResult::kNoAnswer);
-  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kPortUnusable);
+  // Whether it ran is told by the state (it did: the fake runs it without answering).
+  EXPECT_EQ(state_of("robot_mode"), 5.0);
+  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kDone);
   EXPECT_EQ(fake.count("EnableRobot"), 1u);
-  EXPECT_EQ(fake.count("DI"), 0u);
 }
 
 TEST_F(DashboardTest, ClearsAnAlarmAndDoesNotEnable)
@@ -303,7 +304,6 @@ TEST_F(DashboardTest, StopsAnArmThatMovesAfterTheClear)
   EXPECT_EQ(fake.count("Stop"), 1u);
   std::this_thread::sleep_for(50ms);
   EXPECT_FALSE(fake.running());
-  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kPortUnusable);
 }
 
 TEST_F(DashboardTest, WatchesFromTheSendingEvenWhenTheClearIsNotAnswered)
@@ -331,17 +331,17 @@ TEST_F(DashboardTest, SeesAMotionThatIsOverBeforeTheClearIsAnswered)
   EXPECT_EQ(fake.count("Stop"), 1u);
 }
 
-TEST_F(DashboardTest, AFailedProbeOnConfiguringLeavesThePortOutOfStep)
+TEST_F(DashboardTest, AFailedProbeIsTriedAgainByTheNextRequest)
 {
   ASSERT_TRUE(bring_up());
   arm = make_arm();
   ASSERT_EQ(arm->on_configure(state), CallbackReturn::SUCCESS);
-  ASSERT_EQ(arm->on_error(state), CallbackReturn::SUCCESS);  // out of step
+  ASSERT_EQ(arm->on_error(state), CallbackReturn::SUCCESS);  // closes the shared port
   fake.knobs.not_tcp_mode = true;
   EXPECT_EQ(arm->on_configure(state), CallbackReturn::FAILURE);  // RobotMode() refused
-  fake.knobs.not_tcp_mode = false;
   EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kPortUnusable);
-  EXPECT_EQ(fake.count("DI"), 0u);
+  fake.knobs.not_tcp_mode = false;
+  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kDone);
 }
 
 TEST_F(DashboardTest, StopsWhenTheClearIsNotAnsweredAndTheStreamFallsSilent)
@@ -365,13 +365,15 @@ TEST_F(DashboardTest, AnAlarmThatStaysIsAFailureAndNothingMore)
   EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kDone);
 }
 
-TEST_F(DashboardTest, AClearNotAnsweredIsNotDone)
+TEST_F(DashboardTest, AClearNotAnsweredIsNotDoneAndTheNextRequestTakesANewConnection)
 {
   fake.raise_alarm();
   fake.knobs.swallow_clear = true;
   ASSERT_TRUE(bring_up());
   EXPECT_EQ(ask(RequestKind::kClearError).result, RequestResult::kNoAnswer);
-  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kPortUnusable);
+  // As the UR driver's dashboard client: no lockout, a new connection (no late reply on it).
+  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kDone);
+  EXPECT_EQ(fake.count("ClearError"), 1u);  // not sent again
 }
 
 TEST_F(DashboardTest, AStreamThatFallsSilentAfterTheClearIsNotDone)
@@ -381,9 +383,8 @@ TEST_F(DashboardTest, AStreamThatFallsSilentAfterTheClearIsNotDone)
   fake.knobs.silence_after_clear_ms = 30;
   ASSERT_TRUE(bring_up());
   EXPECT_EQ(ask(RequestKind::kClearError).result, RequestResult::kNoFeedback);
-  // Unwatched after a clear: stopped once, and out of step (Codex, on #2, round 3).
+  // Unwatched after a clear: stopped once (Codex, on #2, round 3).
   EXPECT_EQ(fake.count("Stop"), 1u);
-  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kPortUnusable);
 }
 
 TEST_F(DashboardTest, ABusyRefusalDoesNotHideTheResultOfTheOneThatRuns)
@@ -428,7 +429,7 @@ TEST_F(DashboardTest, DeactivatingTakesNothingMoreAndWaitsForWhatRuns)
   EXPECT_EQ(fake.count("DisableRobot"), 0u);
 }
 
-TEST_F(DashboardTest, AfterTheArmsErrorTheDashboardDoesNotReopenThePortByItself)
+TEST_F(DashboardTest, AfterTheArmsErrorTheNextRequestOpensANewConnection)
 {
   ASSERT_TRUE(bring_up());
   arm = make_arm();
@@ -436,12 +437,6 @@ TEST_F(DashboardTest, AfterTheArmsErrorTheDashboardDoesNotReopenThePortByItself)
   ASSERT_EQ(arm->on_activate(state), CallbackReturn::SUCCESS);
   ASSERT_EQ(arm->on_deactivate(state), CallbackReturn::SUCCESS);
   ASSERT_EQ(arm->on_error(state), CallbackReturn::SUCCESS);  // closes the shared port
-  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kPortUnusable);
-  EXPECT_EQ(fake.count("DI"), 0u);
-  // A person configures the dashboard again: a new connection.
-  ASSERT_EQ(dashboard->on_deactivate(state), CallbackReturn::SUCCESS);
-  ASSERT_EQ(dashboard->on_cleanup(state), CallbackReturn::SUCCESS);
-  ASSERT_TRUE(bring_up());
   EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kDone);
 }
 
@@ -548,7 +543,7 @@ TEST_F(DashboardTest, OnlyTheArmThatServosMaySayItStopped)
   EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kDone);
 }
 
-TEST_F(DashboardTest, AnArmStopNotConfirmedKeepsThePortFromTheDashboard)
+TEST_F(DashboardTest, AnArmStopNotConfirmedLeavesTheDashboardReading)
 {
   // What was queued may still run after the arm lets go (Codex, on #2, round 5).
   ASSERT_TRUE(bring_up());
@@ -572,8 +567,10 @@ TEST_F(DashboardTest, AnArmStopNotConfirmedKeepsThePortFromTheDashboard)
   ASSERT_EQ(arm->on_deactivate(state), CallbackReturn::SUCCESS);
   EXPECT_EQ(fake.count("Stop"), 1u);
   std::this_thread::sleep_for(300ms);  // at rest anyway
-  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kPortUnusable);
-  EXPECT_EQ(fake.count("DI"), 0u);
+  // The dashboard reads the state as ever; the arm alone stays refused until configured again
+  // (Nova2sSystem's own rule, from before the dashboard).
+  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kDone);
+  EXPECT_EQ(arm->on_activate(state), CallbackReturn::FAILURE);
 }
 
 TEST_F(DashboardTest, AClearIsNotDoneFromPacketsThatCameBeforeTheReply)

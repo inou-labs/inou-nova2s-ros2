@@ -51,9 +51,6 @@ void Nova2sSystem::done_servoing()
   if (!link_) {return;}
   std::lock_guard<std::mutex> lock(link_->mutex);
   if (link_->servo_owner == this) {
-    // A stop not confirmed leaves what was queued free to run later: the dashboard does not
-    // get the port back until a person configures again (Codex, on #2, round 5).
-    if (stop_unconfirmed_) {link_->out_of_step = true;}
     link_->servoing = false;
     link_->servo_owner = nullptr;
   }
@@ -65,7 +62,6 @@ void Nova2sSystem::release_link(bool close)
   {
     std::lock_guard<std::mutex> lock(link_->mutex);
     const bool mine = link_->servo_owner == this;
-    if (mine && stop_unconfirmed_) {link_->out_of_step = true;}
     if (mine) {
       link_->servoing = false;
       link_->servo_owner = nullptr;
@@ -75,10 +71,7 @@ void Nova2sSystem::release_link(bool close)
       link_.reset();
       return;
     }
-    if (close || link_->link.poisoned()) {
-      link_->link.close();
-      link_->out_of_step = true;
-    }
+    if (close || link_->link.poisoned()) {link_->link.close();}
   }
   link_.reset();
 }
@@ -174,7 +167,7 @@ CallbackReturn Nova2sSystem::on_configure(const rclcpp_lifecycle::State &)
     {
       std::lock_guard<std::mutex> lock(link_->mutex);
       opened = open_shared_link(
-        *link_, config_.robot_ip, config_.dashboard_port, config_.connect_timeout_ms, true, &why);
+        *link_, config_.robot_ip, config_.dashboard_port, config_.connect_timeout_ms, &why);
     }
     if (!opened) {
       RCLCPP_ERROR(logger_, "Command port %u: %s", config_.dashboard_port, why.c_str());
@@ -271,13 +264,19 @@ CallbackReturn Nova2sSystem::on_activate(const rclcpp_lifecycle::State &)
       return CallbackReturn::FAILURE;
     }
   }
-  if (link_->out_of_step || !link_->link.connected() || link_->link.poisoned()) {
-    RCLCPP_ERROR(logger_, "Not activating: the command port is not usable; configure again");
-    return CallbackReturn::FAILURE;
-  }
   if (link_->servoing) {
     RCLCPP_ERROR(logger_, "Not activating: another arm component servos on this controller");
     return CallbackReturn::FAILURE;
+  }
+  {
+    // Closed or poisoned (a lost reply, the dashboard's or ours): opened anew, as any request.
+    std::string why;
+    if (!open_shared_link(
+        *link_, config_.robot_ip, config_.dashboard_port, config_.connect_timeout_ms, &why))
+    {
+      RCLCPP_ERROR(logger_, "Not activating: command port %u: %s", config_.dashboard_port, why.c_str());
+      return CallbackReturn::FAILURE;
+    }
   }
   link_->servoing = true;
   link_->servo_owner = this;

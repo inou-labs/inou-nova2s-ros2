@@ -68,7 +68,7 @@ enum class RequestResult : int
   kBusy = 2,               // another request had not finished; this one was not started
   kInvalid = 3,            // an unknown kind, a terminal outside the cell's, a value not 0/1
   kArmServoing = 4,        // the arm component owns the port (it is active)
-  kPortUnusable = 5,       // 29999 could not be opened, or is out of step after a lost reply
+  kPortUnusable = 5,       // 29999 could not be opened (or the arm servos on a poisoned link)
   kNoFeedback = 6,         // no packet fresher than stale_after_ms
   kWrongState = 7,         // enable not from DISABLED, disable not from ENABLE, clear with no alarm
   kMoving = 8,             // the arm is not at rest
@@ -140,8 +140,6 @@ private:
   Outcome run(const Request & request);
   Outcome power(RequestKind kind, std::unique_lock<std::mutex> & lock);
   Outcome clear_error(std::unique_lock<std::mutex> & lock);
-  // With the link's mutex held: marks the port out of step and passes `outcome` on.
-  Outcome unconfirmed(Outcome outcome);
   // Watches 30004 from `since` for `window_ms`, stopping the arm at the first motion. Every
   // gap longer than stale_after_ms ends it as not seen.
   enum class Watch { kStillAtRest, kMovedAndStopSent, kNotSeen };
