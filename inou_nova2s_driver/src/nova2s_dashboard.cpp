@@ -437,13 +437,15 @@ Nova2sDashboard::Watch Nova2sDashboard::watch_at_rest(
   std::optional<FeedbackReader::SinceMark> in_window;  // the last look taken before the deadline
   while (true) {
     const bool past = Clock::now() >= deadline;
-    auto seen = feedback_.since_mark();
-    if (seen.moved) {  // motion counts whenever it is seen
+    if (!past) {
+      auto seen = feedback_.since_mark();
       *last_seen = seen.last;
-      return stop_it();
-    }
-    if (seen.longest_gap_ms > config_.stale_after_ms) {return Watch::kNotSeen;}
-    if (past) {
+      if (seen.moved) {return stop_it();}
+      if (seen.longest_gap_ms > config_.stale_after_ms) {return Watch::kNotSeen;}
+      in_window = seen;
+    } else {
+      // Judged on the last look within the window only: what comes after it (a jog from the
+      // pendant, say) is not this clear's to stop (Codex, on #2, round 7).
       // Said from a look taken within the window only, never from a packet that came after
       // it (Codex, on #2, round 6), and never from no packet, nor from packets that all came
       // before the reply (rounds 3 and 5).
@@ -452,8 +454,6 @@ Nova2sDashboard::Watch Nova2sDashboard::watch_at_rest(
       return in_window->packets > 0 && in_window->last_at >= answered_at &&
              in_window->last_at <= deadline ? Watch::kStillAtRest : Watch::kNotSeen;
     }
-    *last_seen = seen.last;
-    in_window = seen;
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
 }
