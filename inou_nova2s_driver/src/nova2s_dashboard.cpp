@@ -429,6 +429,12 @@ Nova2sDashboard::Watch Nova2sDashboard::watch_at_rest(
   while (true) {
     const bool past = Clock::now() >= deadline;
     auto seen = feedback_.since_mark();
+    // A motion already seen is stopped at once, whatever is still to be counted (Codex, on #2
+    // and #3 together, round 5).
+    if (seen.moved) {
+      *last_seen = seen.last;
+      return stop_it();
+    }
     if (past && seen.counted_before < deadline) {
       // Something read within the window may not be counted yet (Codex, on #2, round 9):
       // wait for the reading thread to come round, or say it was not seen.
