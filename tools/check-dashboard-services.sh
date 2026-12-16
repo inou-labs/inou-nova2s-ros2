@@ -13,8 +13,12 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Beyond that, it runs only where there is no network but loopback, CI included (CI runs it
 # through tools/ci-dashboard-e2e.sh, in a container taken off its network). Fails closed:
 # unreadable is refused.
-if [[ ! -d /sys/class/net ]] || ls /sys/class/net | grep -v -x lo | grep -q .; then
-  echo "refusing: this machine has a network besides loopback (run it in docker --network none)" >&2
+if ! interfaces="$(ls /sys/class/net)"; then
+  echo "refusing: cannot list the network interfaces" >&2
+  exit 2
+fi
+if [[ "${interfaces}" != "lo" ]]; then
+  echo "refusing: this machine has a network besides loopback (${interfaces//$'\n'/ }); run it in docker --network none" >&2
   exit 2
 fi
 
