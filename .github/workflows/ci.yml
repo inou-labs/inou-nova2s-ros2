@@ -3,6 +3,9 @@
 # - build-and-test：ros:humble と ros:jazzy のコンテナで（粉砕が両方を使う） inou_nova2s_driver をビルドし、colcon test を走らせる。
 #   test_nova2s_system などは 127.0.0.1 の偽のコントローラ（test/fake_nova2s.cpp）だけを相手にする。
 #   偽物で通ることは、実機の確認にはならない。
+# - dashboard-e2e：tools/ci-dashboard-e2e.sh。ビルドしたコンテナのネットワークを外し、tools/check-dashboard-services.sh で
+#   同じ偽物を相手に ros2_control_node を立て、腕とダッシュボードの
+#   2つのハードウェアコンポーネントとダッシュボードのコントローラのサービスを、端から端まで呼ぶ。
 #
 # 長く生きるブランチの守り方（docs/development/git-flow.md の CI）：push のトリガで
 # main・develop・release/*・hotfix/* を見る。
@@ -46,3 +49,16 @@ jobs:
           colcon build --event-handlers console_direct- --cmake-args -DBUILD_TESTING=ON
           colcon test --event-handlers console_direct+ --return-code-on-test-failure
           colcon test-result --verbose
+
+  dashboard-e2e:
+    # コンテナのネットワークを外してから走らせる（tools/ci-dashboard-e2e.sh）。
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [humble, jazzy]
+    steps:
+      - uses: actions/checkout@v4
+      - name: dashboard end to end (fake controller, no network)
+        run: tools/ci-dashboard-e2e.sh ${{ matrix.distro }}

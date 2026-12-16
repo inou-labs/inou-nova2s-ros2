@@ -4,6 +4,10 @@ Dobot Nova 2s の ROS 2（Jazzy・Humble）ドライバ。
 
 - [`inou_nova2s_driver`](inou_nova2s_driver/README.md)：ros2_control のハードウェアインタフェース（`inou_nova2s_driver/Nova2sSystem`）。
   29999 に `ServoJ` を周期ごとに送り、30004 の 8 ms のパケットから状態を読む。
+  電源・アラーム解除・IO・安全状態は、同じ 29999 を分け合う別のコンポーネント（`Nova2sDashboard`）が GPIO で受ける。
+- [`inou_nova2s_controllers`](inou_nova2s_controllers/README.md)：ダッシュボードの GPIO をサービスと
+  `~/safety_state` にするコントローラ（`DashboardController`）。
+- [`inou_nova2s_msgs`](inou_nova2s_msgs)：そのメッセージとサービス。
 - 設計：[`docs/nova2s-driver-design.md`](docs/nova2s-driver-design.md)
 - 規約：[AGENTS.md](AGENTS.md)
 
@@ -16,6 +20,7 @@ Dobot Nova 2s の ROS 2（Jazzy・Humble）ドライバ。
 ## テスト（機械なし）
 
 ```bash
-colcon build --packages-select inou_nova2s_driver --cmake-args -DBUILD_TESTING=ON
-colcon test --packages-select inou_nova2s_driver && colcon test-result --verbose
+colcon build --cmake-args -DBUILD_TESTING=ON
+colcon test && colcon test-result --verbose
+tools/check-dashboard-services.sh "$PWD"   # ネットワークの無いコンテナで。CI は tools/ci-dashboard-e2e.sh <distro>
 ```

@@ -1,0 +1,4 @@
+# DI(terminal) or GetDO(terminal), by the service's name.
+uint16 terminal
+---
+DashboardResult result
