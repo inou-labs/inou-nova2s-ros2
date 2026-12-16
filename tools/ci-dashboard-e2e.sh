@@ -25,7 +25,9 @@ docker exec --env DISTRO="${DISTRO}" --env SKIP_DEPS="${SKIP_DEPS:-}" "${CONTAIN
 set -euo pipefail
 export PATH=/usr/bin:/bin:$PATH
 mkdir -p /tmp/ws/src && cp -r /src /tmp/ws/src/inou-nova2s-ros2 && cd /tmp/ws
+set +u
 source /opt/ros/${DISTRO}/setup.bash
+set -u
 if [[ -z "${SKIP_DEPS}" ]]; then
   apt-get update
   rosdep update --rosdistro "${DISTRO}"
