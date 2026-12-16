@@ -125,6 +125,7 @@ void FeedbackReader::run()
       latest_ = FeedbackSample{*newest, now};
       ++packets_;
       if (marking_) {
+        since_mark_.last_at = now;
         since_mark_.longest_gap_ms = std::max(
           since_mark_.longest_gap_ms,
           std::chrono::duration<double, std::milli>(now - last_arrival_).count());

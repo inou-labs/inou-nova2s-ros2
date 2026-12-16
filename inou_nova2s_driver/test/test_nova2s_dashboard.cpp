@@ -251,18 +251,8 @@ TEST_F(DashboardTest, TakenButNotSeenIsNotDone)
   auto a = ask(RequestKind::kEnable);
   EXPECT_EQ(a.result, RequestResult::kNotReached);
   EXPECT_EQ(a.value, 4.0);
-  // It may still happen: nothing more until configured again, the arm's activation neither
-  // (Codex, on #2, round 3).
-  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kPortUnusable);
-  arm = make_arm();
-  for (int i = 0; i < 300 && fake.robot_mode() != 5; ++i) {  // the enable comes through
-    std::this_thread::sleep_for(10ms);
-  }
-  ASSERT_EQ(fake.robot_mode(), 5u);
-  std::this_thread::sleep_for(50ms);  // and is in a packet
-  EXPECT_EQ(arm->on_configure(state), CallbackReturn::SUCCESS);  // a person configures again
-  EXPECT_EQ(arm->on_activate(state), CallbackReturn::SUCCESS);
-  ASSERT_EQ(arm->on_deactivate(state), CallbackReturn::SUCCESS);
+  // A failure, and nothing more (2026-12-16, user decision): the port stays usable.
+  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kDone);
 }
 
 TEST_F(DashboardTest, NoAnswerLeavesThePortOutOfStepAndNothingIsResent)
@@ -365,14 +355,14 @@ TEST_F(DashboardTest, StopsWhenTheClearIsNotAnsweredAndTheStreamFallsSilent)
   EXPECT_EQ(fake.count("Stop"), 1u);
 }
 
-TEST_F(DashboardTest, AnAlarmThatStaysLeavesThePortOutOfStep)
+TEST_F(DashboardTest, AnAlarmThatStaysIsAFailureAndNothingMore)
 {
-  // It may clear later, after the watch (Codex, on #2, round 4).
+  // 2026-12-16, user decision: no lockout for this yet.
   fake.raise_alarm();
   fake.knobs.clear_leaves_alarm = true;
   ASSERT_TRUE(bring_up());
   EXPECT_EQ(ask(RequestKind::kClearError).result, RequestResult::kStillInAlarm);
-  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kPortUnusable);
+  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kDone);
 }
 
 TEST_F(DashboardTest, AClearNotAnsweredIsNotDone)
@@ -555,6 +545,62 @@ TEST_F(DashboardTest, OnlyTheArmThatServosMaySayItStopped)
   EXPECT_EQ(ask(RequestKind::kDisable).result, RequestResult::kArmServoing);
   EXPECT_EQ(fake.count("DisableRobot"), 0u);
   ASSERT_EQ(arm->on_deactivate(state), CallbackReturn::SUCCESS);
+  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kDone);
+}
+
+TEST_F(DashboardTest, AnArmStopNotConfirmedKeepsThePortFromTheDashboard)
+{
+  // What was queued may still run after the arm lets go (Codex, on #2, round 5).
+  ASSERT_TRUE(bring_up());
+  arm = make_arm();
+  auto arm_states = arm->export_state_interfaces();
+  auto arm_commands = arm->export_command_interfaces();
+  ASSERT_EQ(arm->on_configure(state), CallbackReturn::SUCCESS);
+  ASSERT_EQ(arm->on_activate(state), CallbackReturn::SUCCESS);
+  rclcpp::Time time(0, 0, RCL_STEADY_TIME);
+  rclcpp::Duration period(0, 8000000);
+  const auto began = std::chrono::steady_clock::now();
+  for (auto next = began; std::chrono::steady_clock::now() - began < 150ms; ) {
+    ASSERT_EQ(arm->read(time, period), return_type::OK);
+    const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+    (void)arm_commands[0].set_value(std::min(5.0, 20.0 * t) * M_PI / 180.0);
+    ASSERT_EQ(arm->write(time, period), return_type::OK);
+    next += 8ms;
+    std::this_thread::sleep_until(next);
+  }
+  fake.knobs.stop_error_id = -1;
+  ASSERT_EQ(arm->on_deactivate(state), CallbackReturn::SUCCESS);
+  EXPECT_EQ(fake.count("Stop"), 1u);
+  std::this_thread::sleep_for(300ms);  // at rest anyway
+  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kPortUnusable);
+  EXPECT_EQ(fake.count("DI"), 0u);
+}
+
+TEST_F(DashboardTest, AClearIsNotDoneFromPacketsThatCameBeforeTheReply)
+{
+  // The stream falls silent just before the reply (Codex, on #2, round 5).
+  fake.raise_alarm();
+  fake.knobs.clear_reply_delay_ms = 100;
+  fake.knobs.silence_after_clear_ms = 60;  // stale_after_ms is 50: only the window would end it
+  ASSERT_TRUE(bring_up());
+  EXPECT_NE(ask(RequestKind::kClearError).result, RequestResult::kDone);
+}
+
+TEST_F(DashboardTest, ASeqBeyondWhatADoubleCountsIsIgnored)
+{
+  ASSERT_TRUE(bring_up());
+  command("request_kind", static_cast<double>(RequestKind::kReadInput));
+  command("request_terminal", 1);
+  command("request_seq", 1e30);
+  cycle();
+  std::this_thread::sleep_for(50ms);
+  cycle();
+  EXPECT_EQ(fake.count("DI"), 0u);
+  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kDone);  // still counts on
+  // And across a deactivation with it still in the command interface (round 6).
+  command("request_seq", 1e30);
+  ASSERT_EQ(dashboard->on_deactivate(state), CallbackReturn::SUCCESS);
+  ASSERT_EQ(dashboard->on_activate(state), CallbackReturn::SUCCESS);
   EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kDone);
 }
 

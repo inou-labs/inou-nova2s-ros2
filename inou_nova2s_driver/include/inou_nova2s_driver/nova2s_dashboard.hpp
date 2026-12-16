@@ -146,7 +146,7 @@ private:
   // gap longer than stale_after_ms ends it as not seen.
   enum class Watch { kStillAtRest, kMovedAndStopSent, kNotSeen };
   Watch watch_at_rest(std::chrono::steady_clock::time_point since, int window_ms,
-    std::optional<Feedback> * last_seen);
+    std::chrono::steady_clock::time_point answered_at, std::optional<Feedback> * last_seen);
   Outcome io(const Request & request, RequestKind kind);
   bool at_rest(const Feedback & f) const;
   std::optional<FeedbackSample> fresh_sample() const;

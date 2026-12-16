@@ -22,6 +22,7 @@ constexpr std::uint64_t kEnabled = static_cast<std::uint64_t>(RobotMode::kEnable
 constexpr std::uint64_t kInError = static_cast<std::uint64_t>(RobotMode::kError);
 
 bool whole(double v) {return std::isfinite(v) && std::floor(v) == v;}
+constexpr double kLargestSeq = 9007199254740991.0;  // 2^53 - 1
 
 // 0 unless `v` is exactly one of the request kinds; checked as a double, before any cast
 // (a cast of 1e30 to int is undefined; Codex, on #2).
@@ -177,7 +178,11 @@ CallbackReturn Nova2sDashboard::on_cleanup(const rclcpp_lifecycle::State &)
 CallbackReturn Nova2sDashboard::on_activate(const rclcpp_lifecycle::State &)
 {
   // Whatever the command interfaces hold now was not asked of this activation.
-  if (std::isfinite(seq_command_)) {last_seq_seen_ = std::max(last_seq_seen_, seq_command_);}
+  // Only a number write() would have taken (Codex, on #2, round 6): one beyond 2^53 - 1 left
+  // in the command interface would otherwise refuse every request after it.
+  if (whole(seq_command_) && seq_command_ <= kLargestSeq) {
+    last_seq_seen_ = std::max(last_seq_seen_, seq_command_);
+  }
   std::lock_guard<std::mutex> lock(mutex_);
   accepting_ = true;
   return CallbackReturn::SUCCESS;
@@ -257,7 +262,8 @@ return_type Nova2sDashboard::read(const rclcpp::Time &, const rclcpp::Duration &
 return_type Nova2sDashboard::write(const rclcpp::Time &, const rclcpp::Duration &)
 {
   const double seq = seq_command_;
-  if (!whole(seq) || seq <= last_seq_seen_) {return return_type::OK;}
+  // Only numbers a double counts exactly: one beyond would leave no next (Codex, on #2).
+  if (!whole(seq) || seq <= last_seq_seen_ || seq > kLargestSeq) {return return_type::OK;}
   last_seq_seen_ = seq;
   Request r{seq, kind_of(kind_command_), terminal_command_, value_command_};
   {
@@ -357,7 +363,6 @@ Nova2sDashboard::Outcome Nova2sDashboard::power(
   if (!s) {return {RequestResult::kNoFeedback, kNan, 0};}
   const Feedback & f = s->feedback;
   if (in_alarm(f) || f.collision_state != 0) {return {RequestResult::kAlarm, kNan, 0};}
-  // Below: once the sentence is taken, an outcome other than done is unconfirmed().
   if (f.robot_mode != (enable ? kDisabled : kEnabled)) {
     return {RequestResult::kWrongState, static_cast<double>(f.robot_mode), 0};
   }
@@ -388,7 +393,7 @@ Nova2sDashboard::Outcome Nova2sDashboard::power(
     auto p = feedback_.wait_newer(last, std::max(1, std::min(left_ms, config_.stale_after_ms)));
     if (!p) {
       if (left_ms < config_.stale_after_ms) {break;}  // the window ended, not the stream
-      return unconfirmed({RequestResult::kNoFeedback, seen, 0});
+      return {RequestResult::kNoFeedback, seen, 0};
     }
     // Only what was seen within power_timeout_ms (Codex, on #2, round 4).
     if (p->received_at > deadline) {break;}
@@ -396,7 +401,9 @@ Nova2sDashboard::Outcome Nova2sDashboard::power(
     seen = static_cast<double>(p->feedback.robot_mode);
     if (p->feedback.robot_mode == wanted) {return {RequestResult::kDone, seen, 0};}
   }
-  return unconfirmed({RequestResult::kNotReached, seen, 0});
+  // Said as a failure and nothing more (2026-12-16, user decision: minimal first; a lockout
+  // until a person confirms is for later, design doc 4 (g)).
+  return {RequestResult::kNotReached, seen, 0};
 }
 
 Nova2sDashboard::Outcome Nova2sDashboard::unconfirmed(Outcome outcome)
@@ -412,7 +419,8 @@ Nova2sDashboard::Outcome Nova2sDashboard::unconfirmed(Outcome outcome)
 }
 
 Nova2sDashboard::Watch Nova2sDashboard::watch_at_rest(
-  Clock::time_point since, int window_ms, std::optional<Feedback> * last_seen)
+  Clock::time_point since, int window_ms, Clock::time_point answered_at,
+  std::optional<Feedback> * last_seen)
 {
   // Every packet since the mark (set before the sentence went out) counts, those that came
   // while the reply was awaited included (feedback_reader.hpp, SinceMark).
@@ -426,15 +434,26 @@ Nova2sDashboard::Watch Nova2sDashboard::watch_at_rest(
         "was accepted" : "was NOT accepted");
       return Watch::kMovedAndStopSent;
     };
+  std::optional<FeedbackReader::SinceMark> in_window;  // the last look taken before the deadline
   while (true) {
+    const bool past = Clock::now() >= deadline;
     auto seen = feedback_.since_mark();
-    *last_seen = seen.last;
-    if (seen.moved) {return stop_it();}
-    if (seen.longest_gap_ms > config_.stale_after_ms) {return Watch::kNotSeen;}
-    if (Clock::now() >= deadline) {
-      // Never "at rest" from no packet at all, nor from a window that has already gone by.
-      return seen.packets > 0 ? Watch::kStillAtRest : Watch::kNotSeen;
+    if (seen.moved) {  // motion counts whenever it is seen
+      *last_seen = seen.last;
+      return stop_it();
     }
+    if (seen.longest_gap_ms > config_.stale_after_ms) {return Watch::kNotSeen;}
+    if (past) {
+      // Said from a look taken within the window only, never from a packet that came after
+      // it (Codex, on #2, round 6), and never from no packet, nor from packets that all came
+      // before the reply (rounds 3 and 5).
+      if (!in_window) {return Watch::kNotSeen;}
+      *last_seen = in_window->last;
+      return in_window->packets > 0 && in_window->last_at >= answered_at &&
+             in_window->last_at <= deadline ? Watch::kStillAtRest : Watch::kNotSeen;
+    }
+    *last_seen = seen.last;
+    in_window = seen;
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
 }
@@ -461,10 +480,11 @@ Nova2sDashboard::Outcome Nova2sDashboard::clear_error(std::unique_lock<std::mute
     return {RequestResult::kPortUnusable, kNan, 0};
   }
   std::optional<Feedback> seen;
-  // The window runs at least power_timeout_ms past the reply, whenever the reply came.
+  // The window runs power_timeout_ms past the reply, whenever the reply came.
+  const auto answered_at = Clock::now();
   const int window_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
-      Clock::now() - sent_at).count()) + config_.power_timeout_ms;
-  const auto watched = watch_at_rest(sent_at, window_ms, &seen);
+      answered_at - sent_at).count()) + config_.power_timeout_ms;
+  const auto watched = watch_at_rest(sent_at, window_ms, answered_at, &seen);
   const double mode = seen ? static_cast<double>(seen->robot_mode) : kNan;
   if (watched == Watch::kMovedAndStopSent) {
     return unconfirmed({RequestResult::kMovedAfterClear, mode, 0});
@@ -488,8 +508,8 @@ Nova2sDashboard::Outcome Nova2sDashboard::clear_error(std::unique_lock<std::mute
   if (r.reply.error_id != 0) {
     return {RequestResult::kControllerRefused, mode, r.reply.error_id};
   }
-  // Taken and the alarm still there: it may yet clear, after the watch (Codex, on #2, round 4).
-  if (in_alarm(*seen)) {return unconfirmed({RequestResult::kStillInAlarm, mode, 0});}
+  // Taken and the alarm still there: said as a failure (2026-12-16, user decision, as above).
+  if (in_alarm(*seen)) {return {RequestResult::kStillInAlarm, mode, 0};}
   return {RequestResult::kDone, mode, 0};
 }
 

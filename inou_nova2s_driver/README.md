@@ -47,7 +47,7 @@ DobotStudio Pro、Inou Robot Studio の `nova2s` アダプタ、Dobot の ROS �
 
 | 種類 | 名前 | 意味 |
 |---|---|---|
-| command | `request_seq` | 前より大きい整数を書くと要求が始まる |
+| command | `request_seq` | 前より大きい整数（2^53−1 まで）を書くと要求が始まる |
 | command | `request_kind` | 1 有効化、2 無効化、3 アラーム解除、4 出力を設定、5 出力を読む、6 入力を読む |
 | command | `request_terminal` | IO の端子（1 から） |
 | command | `request_value` | 出力を設定するときの 0／1 |
@@ -67,7 +67,7 @@ DobotStudio Pro、Inou Robot Studio の `nova2s` アダプタ、Dobot の ROS �
   - 腕が動いたら `Stop()` を送る。ただし `Stop()` を送れるのは `ClearError()` の応答を待ち終えた後で、
     待つのは最長 `reply_timeout_ms`（接続が1本で、文は1つずつしか送れない）。応答が来ていなくても送る。
   - 見ている間にパケットが `stale_after_ms` より空いたら、やはり `Stop()` を1回送り、分からないと答える。
-- 受理された電源・解除の結果を確かめられなかったとき（見えない・時間内に変わらない・解除の後に動いた・アラームが残った）は、
+- 受理された文の応答が来なかったとき、解除の後に腕が動いたとき、解除の後に 30004 が途切れたときは、
   接続を out of step にする。どちらかのコンポーネントを設定し直すまで、腕は activate できず、ダッシュボードも何も送らない。
 - 同じコントローラの腕のコンポーネントが2つあれば、servo できるのは1つだけ。止めたと言えるのも、servo している本人だけ。
 - 出力を設定したら `GetDO` で読み返す。
