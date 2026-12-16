@@ -399,7 +399,12 @@ Nova2sDashboard::Outcome Nova2sDashboard::power(
     if (p->received_at > deadline) {break;}
     last = p->received_at;
     seen = static_cast<double>(p->feedback.robot_mode);
-    if (p->feedback.robot_mode == wanted) {return {RequestResult::kDone, seen, 0};}
+    // The mode, and the rest of the same packet agreeing with it: enabled (or not) and no
+    // alarm (Codex, on #2 to #4 together, round 10).
+    const Feedback & f = p->feedback;
+    const bool agrees = (f.enable_status != 0) == enable && f.error_status == 0 &&
+      f.collision_state == 0;
+    if (f.robot_mode == wanted && agrees) {return {RequestResult::kDone, seen, 0};}
   }
   // Said as a failure and nothing more (2026-12-16, user decision: minimal first; a lockout
   // until a person confirms is for later, design doc 4 (g)).

@@ -7,6 +7,7 @@ network. Exits 0 only when every step said what it should.
 Never point this at a real arm: it sends EnableRobot()/DisableRobot()/DOInstant().
 """
 import math
+import os
 import sys
 import time
 
@@ -58,7 +59,21 @@ class Check(Node):
         return r.ok
 
 
+def only_loopback():
+    """True only where the one network is loopback: no other host's node can be reached."""
+    try:
+        return sorted(os.listdir("/sys/class/net")) == ["lo"]
+    except OSError:
+        return False
+
+
 def main():
+    # Checked here too, not only in check-dashboard-services.sh: run on its own, this still
+    # refuses where a real arm's dashboard could answer (Codex, on #2 to #4 together, round 10).
+    if not only_loopback():
+        print("refusing: a network besides loopback (run it through tools/check-dashboard-services.sh)",
+              file=sys.stderr)
+        return 2
     rclpy.init()
     node = Check()
     try:
