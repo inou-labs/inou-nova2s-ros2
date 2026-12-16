@@ -375,9 +375,10 @@ Nova2sDashboard::Outcome Nova2sDashboard::power(
   }
   if (!at_rest(f)) {return {RequestResult::kMoving, kNan, 0};}
 
-  if (!still_fresh(*s)) {return {RequestResult::kNoFeedback, kNan, 0};}
   const std::string sentence = enable ? "EnableRobot()" : "DisableRobot()";
   RCLCPP_WARN(logger_, "Sending %s, as asked", sentence.c_str());
+  // Right before it goes out, after the log (Codex, on #2 to #4 together, round 12).
+  if (!still_fresh(*s)) {return {RequestResult::kNoFeedback, kNan, 0};}
   auto r = link_->link.call(sentence, config_.power_timeout_ms);
   if (r.outcome != DashboardLink::Outcome::kAnswered) {
     RCLCPP_ERROR(
@@ -483,7 +484,6 @@ Nova2sDashboard::Outcome Nova2sDashboard::clear_error(std::unique_lock<std::mute
   }
   if (!at_rest(s->feedback)) {return {RequestResult::kMoving, kNan, 0};}
 
-  if (!still_fresh(*s)) {return {RequestResult::kNoFeedback, kNan, 0};}
   RCLCPP_WARN(logger_, "Sending ClearError(), as asked. It does not enable the arm.");
   // Every packet from before the sentence goes out is watched, those that come while its reply
   // is awaited too: a queue the alarm held may run as soon as it is cleared, even a motion that
@@ -491,6 +491,8 @@ Nova2sDashboard::Outcome Nova2sDashboard::clear_error(std::unique_lock<std::mute
   // awaited only reply_timeout_ms: the longest a motion can go on before Stop() can be sent
   // (one command port, one sentence at a time).
   feedback_.mark(config_.at_rest_below_deg_s);
+  // Right before it goes out, after the log and the mark (Codex, on #2 to #4 together, round 12).
+  if (!still_fresh(*s)) {return {RequestResult::kNoFeedback, kNan, 0};}
   const auto sent_at = Clock::now();
   auto r = link_->link.call("ClearError()", config_.reply_timeout_ms);
   if (r.outcome == DashboardLink::Outcome::kNotConnected) {

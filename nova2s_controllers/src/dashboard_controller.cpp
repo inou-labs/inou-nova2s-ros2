@@ -235,6 +235,15 @@ DashboardResult DashboardController::ask(Kind kind, int terminal, double value)
     out.meaning = meaning_of(out.code);
     return out;
   }
+  if (next_seq_ > kLargestSeq) {
+    // The hardware takes no number beyond 2^53 - 1 (Codex, on #2 to #4 together, round 12).
+    RCLCPP_ERROR(
+      get_node()->get_logger(), "Request numbers are used up: recreate the dashboard hardware "
+      "and this controller");
+    out.code = DashboardResult::INVALID;
+    out.meaning = "request numbers are used up; recreate the dashboard hardware and this controller";
+    return out;
+  }
   Pending p;
   p.seq = next_seq_;
   p.activation = activation_;
