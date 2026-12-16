@@ -65,6 +65,11 @@ void FeedbackReader::run()
   buffer.reserve(4 * kFeedbackBytes);
   std::uint8_t chunk[4096];
   while (running_) {
+    {
+      // All read so far is counted: whatever comes next is read from now on.
+      std::lock_guard<std::mutex> lock(mutex_);
+      since_mark_.counted_before = std::chrono::steady_clock::now();
+    }
     std::size_t n = 0;
     // Short, so stop() is never kept waiting; staleness is judged by the reader of latest().
     auto io = socket_.receive(chunk, sizeof(chunk), &n, 20);
@@ -143,7 +148,9 @@ void FeedbackReader::mark(double at_rest_below_deg_s)
   mark_threshold_deg_s_ = at_rest_below_deg_s;
   last_arrival_ = std::chrono::steady_clock::now();
   window_end_ = std::chrono::steady_clock::time_point::max();
+  const auto counted = since_mark_.counted_before;
   since_mark_ = SinceMark{};
+  since_mark_.counted_before = counted;
 }
 
 void FeedbackReader::end_window_at(std::chrono::steady_clock::time_point end)

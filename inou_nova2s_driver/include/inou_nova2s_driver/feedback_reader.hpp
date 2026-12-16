@@ -51,6 +51,8 @@ public:
     std::uint64_t packets = 0;
     std::optional<Feedback> last;
     std::chrono::steady_clock::time_point last_at{};  // when `last` arrived
+    // The reading thread has counted everything it read before this moment.
+    std::chrono::steady_clock::time_point counted_before{};
   };
   void mark(double at_rest_below_deg_s);
   // Packets read after `end` no longer count, and the silence is measured up to it.

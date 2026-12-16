@@ -440,9 +440,18 @@ Nova2sDashboard::Watch Nova2sDashboard::watch_at_rest(
   feedback_.end_window_at(deadline);
   while (true) {
     const bool past = Clock::now() >= deadline;
-    // Past it, let a batch read before the deadline finish being counted first.
-    if (past) {std::this_thread::sleep_for(std::chrono::milliseconds(10));}
     auto seen = feedback_.since_mark();
+    if (past && seen.counted_before < deadline) {
+      // Something read within the window may not be counted yet (Codex, on #2, round 9):
+      // wait for the reading thread to come round, or say it was not seen.
+      if (Clock::now() < deadline + std::chrono::milliseconds(config_.stale_after_ms)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        continue;
+      }
+      *last_seen = seen.last;
+      if (seen.moved) {return stop_it();}
+      return Watch::kNotSeen;
+    }
     *last_seen = seen.last;
     if (seen.moved) {return stop_it();}
     if (seen.longest_gap_ms > config_.stale_after_ms) {return Watch::kNotSeen;}
