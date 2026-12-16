@@ -1,0 +1,207 @@
+#include <gtest/gtest.h>
+
+#include <cmath>
+
+#include "inou_nova2s_driver/servo_policy.hpp"
+
+using namespace inou_nova2s_driver;
+
+namespace
+{
+const ServoLimits kLimits{0.04, 30.0, 2, 1e-4};  // 40 ms, 30 deg/s -> 1.2 deg per ServoJ
+const std::array<double, 6> Z{};  // the arm measured at zero
+}
+
+TEST(ServoPolicy, HoldsAnUnchangedCommand)
+{
+  ServoHistory h;
+  h.last_sent_deg = {1, 2, 3, 4, 5, 6};
+  const std::array<double, 6> there{1, 2, 3, 4, 5, 6};
+  EXPECT_EQ(decide_servo({1, 2, 3, 4, 5, 6}, there, h, 0, 0.04, kLimits).action, ServoAction::kHold);
+  EXPECT_EQ(
+    decide_servo({1, 2, 3, 4, 5, 6.00005}, there, h, 0, 0.04, kLimits).action, ServoAction::kHold);
+}
+
+TEST(ServoPolicy, HoldsWhenThereIsNoCommand)
+{
+  ServoHistory h;
+  EXPECT_EQ(
+    decide_servo({NAN, 0, 0, 0, 0, 0}, Z, h, 0, 0.04, kLimits).action, ServoAction::kHold);
+}
+
+TEST(ServoPolicy, FaultsOnACommandThatIsNotANumberOnceAnythingWasSent)
+{
+  ServoHistory h;
+  h.any_sent = true;
+  h.first_sent_id = h.last_sent_id = 100;
+  EXPECT_EQ(
+    decide_servo({0, INFINITY, 0, 0, 0, 0}, Z, h, 100, 0.04, kLimits).action,
+    ServoAction::kFault);
+  ServoHistory parked;
+  parked.parked = true;
+  EXPECT_EQ(
+    decide_servo({NAN, 0, 0, 0, 0, 0}, Z, parked, 0, 0.04, kLimits).action, ServoAction::kFault);
+}
+
+TEST(ServoPolicy, FaultsWhenTheArmMovedBeforeTheFirstServoJ)
+{
+  ServoHistory h;  // started at zero, nothing sent
+  EXPECT_EQ(
+    decide_servo({0.5, 0, 0, 0, 0, 0}, {30, 0, 0, 0, 0, 0}, h, 0, 0.04, kLimits).action,
+    ServoAction::kFault);
+  // Even while the command is unchanged.
+  EXPECT_EQ(
+    decide_servo({0, 0, 0, 0, 0, 0}, {0, 0.2, 0, 0, 0, 0}, h, 0, 0.04, kLimits).action,
+    ServoAction::kFault);
+  EXPECT_EQ(
+    decide_servo({0.5, 0, 0, 0, 0, 0}, {0.05, 0, 0, 0, 0, 0}, h, 0, 0.04, kLimits).action,
+    ServoAction::kSend);
+}
+
+TEST(ServoPolicy, RefusesATargetOutsideTheTravelHoweverSlowly)
+{
+  ServoLimits bounded = kLimits;
+  bounded.max_deg[1] = 10.0;
+  ServoHistory h;
+  h.any_sent = true;
+  h.last_sent_deg = {0, 9.99, 0, 0, 0, 0};
+  const std::array<double, 6> there{0, 9.99, 0, 0, 0, 0};
+  auto d = decide_servo({0, 10.01, 0, 0, 0, 0}, there, h, 0, 0.04, bounded);
+  EXPECT_EQ(d.action, ServoAction::kFault);
+  EXPECT_NE(d.why.find("J2"), std::string::npos) << d.why;
+  EXPECT_EQ(
+    decide_servo({0, 10.0, 0, 0, 0, 0}, there, h, 0, 0.04, bounded).action, ServoAction::kSend);
+}
+
+TEST(ServoPolicy, JudgesWhatIsWrittenNotWhatWasAsked)
+{
+  // t is written in whole ms and rounded UP: 8.49 ms is written 0.009, never 0.008.
+  ServoLimits fast = kLimits;
+  fast.period_s = 0.008;
+  fast.max_joint_velocity_deg_s = 180.0;
+  EXPECT_DOUBLE_EQ(servo_t_s(0.00849, fast), 0.009);
+  EXPECT_DOUBLE_EQ(servo_t_s(0.008, fast), 0.008);
+  ServoHistory h;
+  auto d = decide_servo({1.52, 0, 0, 0, 0, 0}, Z, h, 0, 0.00849, fast);
+  EXPECT_EQ(d.action, ServoAction::kSend);
+  EXPECT_LE(1.52 / d.t_s, 180.0);
+  // An angle that rounds past the travel when written is refused.
+  ServoLimits bounded = kLimits;
+  bounded.max_deg[0] = 0.99995;
+  EXPECT_EQ(
+    decide_servo({0.99995, 0, 0, 0, 0, 0}, Z, h, 0, 0.04, bounded).action, ServoAction::kFault);
+  d = decide_servo({0.99994, 0, 0, 0, 0, 0}, Z, h, 0, 0.04, bounded);
+  EXPECT_EQ(d.action, ServoAction::kSend);
+  EXPECT_DOUBLE_EQ(d.command_deg[0], 0.9999);
+}
+
+TEST(ServoPolicy, TheFirstStepIsMeasuredFromTheArmTooWhenItHasDrifted)
+{
+  // Started at 0, the arm reads -0.09 (within the drift allowed), and the target is +1.2:
+  // the arm would move 1.29 in 40 ms, more than the 1.2 allowed.
+  ServoHistory h;
+  EXPECT_EQ(
+    decide_servo({1.2, 0, 0, 0, 0, 0}, {-0.09, 0, 0, 0, 0, 0}, h, 0, 0.04, kLimits).action,
+    ServoAction::kFault);
+  EXPECT_EQ(
+    decide_servo({1.1, 0, 0, 0, 0, 0}, {-0.09, 0, 0, 0, 0, 0}, h, 0, 0.04, kLimits).action,
+    ServoAction::kSend);
+}
+
+TEST(ServoPolicy, SendsAStepWithinTheLimit)
+{
+  ServoHistory h;
+  EXPECT_EQ(decide_servo({1.2, 0, 0, 0, 0, -1.2}, Z, h, 0, 0.04, kLimits).action, ServoAction::kSend);
+}
+
+TEST(ServoPolicy, RefusesALongerStepRatherThanClampingIt)
+{
+  ServoHistory h;
+  auto d = decide_servo({0, 0, 0, 0, 1.21, 0}, Z, h, 0, 0.04, kLimits);
+  EXPECT_EQ(d.action, ServoAction::kFault);
+  EXPECT_NE(d.why.find("J5"), std::string::npos);
+}
+
+TEST(ServoPolicy, ALateTickCarriesALongerStepAtTheSameSpeed)
+{
+  ServoHistory h;
+  auto d = decide_servo({1.4, 0, 0, 0, 0, 0}, Z, h, 0, 0.05, kLimits);
+  EXPECT_EQ(d.action, ServoAction::kSend);
+  EXPECT_DOUBLE_EQ(d.t_s, 0.05);
+  // Never shorter than T, never longer than 2T.
+  EXPECT_DOUBLE_EQ(decide_servo({0.1, 0, 0, 0, 0, 0}, Z, h, 0, 0.001, kLimits).t_s, 0.04);
+  EXPECT_DOUBLE_EQ(decide_servo({0.1, 0, 0, 0, 0, 0}, Z, h, 0, 5.0, kLimits).t_s, 0.08);
+  EXPECT_EQ(
+    decide_servo({2.5, 0, 0, 0, 0, 0}, Z, h, 0, 5.0, kLimits).action, ServoAction::kFault);
+}
+
+TEST(ServoPolicy, WaitsWhileTwoAreQueuedAndNotStarted)
+{
+  ServoHistory h;
+  h.any_sent = true;
+  h.first_sent_id = 100;
+  h.last_sent_id = 110;
+  EXPECT_EQ(decide_servo({0.5, 0, 0, 0, 0, 0}, Z, h, 109, 0.04, kLimits).action, ServoAction::kSend);
+  EXPECT_EQ(
+    decide_servo({0.5, 0, 0, 0, 0, 0}, Z, h, 108, 0.04, kLimits).action, ServoAction::kWaitForQueue);
+}
+
+TEST(ServoPolicy, CountsWhatIsSentBeforeTheFirstOfItStarts)
+{
+  ServoHistory h;
+  h.any_sent = true;
+  h.first_sent_id = 100;
+  h.last_sent_id = 100;
+  // The controller still names what it ran before (here 7): one of ours is waiting.
+  EXPECT_EQ(decide_servo({0.5, 0, 0, 0, 0, 0}, Z, h, 7, 0.04, kLimits).action, ServoAction::kSend);
+  h.last_sent_id = 101;
+  EXPECT_EQ(
+    decide_servo({0.5, 0, 0, 0, 0, 0}, Z, h, 7, 0.04, kLimits).action, ServoAction::kWaitForQueue);
+}
+
+TEST(ServoPolicy, StopsHereWhenTheCommandGoesBackToWhereTheArmIs)
+{
+  // A cancel: the controller holds at the measured 3.0 while 4.4 was already queued.
+  ServoHistory h;
+  h.any_sent = true;  // queued: the arm trails what was sent
+  h.last_sent_deg = {4.4, 0, 0, 0, 0, 0};
+  const std::array<double, 6> measured{3.3, 0, 0, 0, 0, 0};
+  EXPECT_EQ(
+    decide_servo({3.0, 0, 0, 0, 0, 0}, measured, h, 0, 0.04, kLimits).action, ServoAction::kStopHere);
+  // Not "here": beyond what was sent, away from the arm.
+  EXPECT_EQ(
+    decide_servo({5.7, 0, 0, 0, 0, 0}, measured, h, 0, 0.04, kLimits).action, ServoAction::kFault);
+  // Not "here": closer to the arm, but further than two periods' travel from it.
+  ServoHistory far = h;
+  far.last_sent_deg = {8, 0, 0, 0, 0, 0};
+  auto d = decide_servo({0.8, 0, 0, 0, 0, 0}, {3.3, 0, 0, 0, 0, 0}, far, 0, 0.04, kLimits);
+  EXPECT_EQ(d.action, ServoAction::kFault);
+  EXPECT_NE(d.why.find("would move"), std::string::npos) << d.why;
+}
+
+TEST(ServoPolicy, SendsNothingWhileParkedAndResumesWhenTheCommandLeaves)
+{
+  ServoHistory h;
+  h.parked = true;
+  h.parked_command_deg = {3.0, 0, 0, 0, 0, 0};
+  h.last_sent_deg = {4.4, 0, 0, 0, 0, 0};
+  const std::array<double, 6> measured{3.4, 0, 0, 0, 0, 0};
+  EXPECT_EQ(
+    decide_servo({3.0, 0, 0, 0, 0, 0}, measured, h, 0, 0.04, kLimits).action, ServoAction::kHold);
+  EXPECT_EQ(
+    decide_servo({3.41, 0, 0, 0, 0, 0}, measured, h, 0, 0.04, kLimits).action, ServoAction::kResume);
+}
+
+TEST(ServoPolicy, FaultsWhenTheControllerRunsSomethingItWasNotSentByThisDriver)
+{
+  ServoHistory h;
+  h.any_sent = true;
+  h.last_sent_id = 110;
+  h.last_sent_deg = {0.5, 0, 0, 0, 0, 0};
+  EXPECT_EQ(decide_servo({0.6, 0, 0, 0, 0, 0}, Z, h, 111, 0.04, kLimits).action, ServoAction::kFault);
+  // Also while holding the same target, and while parked.
+  EXPECT_EQ(decide_servo({0.5, 0, 0, 0, 0, 0}, Z, h, 111, 0.04, kLimits).action, ServoAction::kFault);
+  h.parked = true;
+  h.parked_command_deg = {0.5, 0, 0, 0, 0, 0};
+  EXPECT_EQ(decide_servo({0.5, 0, 0, 0, 0, 0}, Z, h, 111, 0.04, kLimits).action, ServoAction::kFault);
+}
