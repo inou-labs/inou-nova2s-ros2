@@ -77,6 +77,7 @@ void FeedbackReader::run()
   // held_up_after_ before its end is old by the time it is whole: history only, never latest()
   // nor the watch's `last` (Codex, on #2 and #3 together, round 4).
   auto partial_since = last_returned;
+  bool held_up = false;
   while (running_) {
     {
       // All read so far is counted: whatever comes next is read from now on.
@@ -87,7 +88,9 @@ void FeedbackReader::run()
     // Short, so stop() is never kept waiting; staleness is judged by the reader of latest().
     auto io = socket_.receive(chunk, sizeof(chunk), &n, 20);
     const auto returned = std::chrono::steady_clock::now();
-    const bool held_up = returned - last_returned > held_up_after_;
+    // Kept across reads that time out: the batch read next is still the backlog (Codex, on #2
+    // and #3 together, round 5).
+    held_up = held_up || returned - last_returned > held_up_after_;
     last_returned = returned;
     if (io == TcpSocket::Io::kTimedOut) {continue;}
     if (io != TcpSocket::Io::kOk) {
@@ -163,7 +166,9 @@ void FeedbackReader::run()
       consume(std::chrono::steady_clock::now());
     }
     last_returned = std::chrono::steady_clock::now();
-    if (newest && !held_up) {
+    const bool history_only = held_up;
+    held_up = false;
+    if (newest && !history_only) {
       std::lock_guard<std::mutex> lock(mutex_);
       const auto now = std::chrono::steady_clock::now();
       latest_ = FeedbackSample{*newest, now};
