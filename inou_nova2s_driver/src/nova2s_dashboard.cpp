@@ -146,7 +146,7 @@ CallbackReturn Nova2sDashboard::on_configure(const rclcpp_lifecycle::State &)
   {
     std::lock_guard<std::mutex> lock(link_->mutex);
     opened = open_shared_link(
-      *link_, config_.robot_ip, config_.dashboard_port, config_.connect_timeout_ms, true, &why);
+      *link_, config_.robot_ip, config_.dashboard_port, config_.connect_timeout_ms, &why);
   }
   if (!opened) {
     RCLCPP_ERROR(logger_, "Command port %u: %s", config_.dashboard_port, why.c_str());
@@ -329,11 +329,11 @@ Nova2sDashboard::Outcome Nova2sDashboard::run(const Request & request)
   // Held to the last reading: the arm cannot activate in the middle of a request.
   std::unique_lock<std::mutex> lock(link_->mutex);
   if (link_->servoing) {return {RequestResult::kArmServoing, kNan, 0};}
-  // Out of step after a reply that never came: the sentence may still run, and the next reply
-  // could be its. Not reopened here; configuring a component again opens a new connection.
+  // After a reply that never came the old connection is not used again: a new one carries no
+  // late reply. Whether the sentence ran is told by the state read from 30004.
   std::string why;
   if (!open_shared_link(
-      *link_, config_.robot_ip, config_.dashboard_port, config_.connect_timeout_ms, false, &why))
+      *link_, config_.robot_ip, config_.dashboard_port, config_.connect_timeout_ms, &why))
   {
     RCLCPP_ERROR(logger_, "Command port %u: %s", config_.dashboard_port, why.c_str());
     return {RequestResult::kPortUnusable, kNan, 0};
@@ -351,7 +351,6 @@ Nova2sDashboard::Outcome Nova2sDashboard::run(const Request & request)
       out = io(request, kind);
       break;
   }
-  if (link_->link.poisoned() || !link_->link.connected()) {link_->out_of_step = true;}
   return out;
 }
 
@@ -406,18 +405,6 @@ Nova2sDashboard::Outcome Nova2sDashboard::power(
   return {RequestResult::kNotReached, seen, 0};
 }
 
-Nova2sDashboard::Outcome Nova2sDashboard::unconfirmed(Outcome outcome)
-{
-  // Taken by the controller and not seen to have happened: it may still happen, after the
-  // arm has been judged and activated. Nothing uses the port until a person configures a
-  // component again (Codex, on #2).
-  link_->out_of_step = true;
-  RCLCPP_ERROR(
-    logger_, "%s: the command port is out of step until a component is configured again",
-    result_name(outcome.result).c_str());
-  return outcome;
-}
-
 Nova2sDashboard::Watch Nova2sDashboard::watch_at_rest(
   Clock::time_point since, int window_ms, Clock::time_point answered_at,
   std::optional<Feedback> * last_seen)
@@ -440,9 +427,18 @@ Nova2sDashboard::Watch Nova2sDashboard::watch_at_rest(
   feedback_.end_window_at(deadline);
   while (true) {
     const bool past = Clock::now() >= deadline;
-    // Past it, let a batch read before the deadline finish being counted first.
-    if (past) {std::this_thread::sleep_for(std::chrono::milliseconds(10));}
     auto seen = feedback_.since_mark();
+    if (past && seen.counted_before < deadline) {
+      // Something read within the window may not be counted yet (Codex, on #2, round 9):
+      // wait for the reading thread to come round, or say it was not seen.
+      if (Clock::now() < deadline + std::chrono::milliseconds(config_.stale_after_ms)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        continue;
+      }
+      *last_seen = seen.last;
+      if (seen.moved) {return stop_it();}
+      return Watch::kNotSeen;
+    }
     *last_seen = seen.last;
     if (seen.moved) {return stop_it();}
     if (seen.longest_gap_ms > config_.stale_after_ms) {return Watch::kNotSeen;}
@@ -483,7 +479,7 @@ Nova2sDashboard::Outcome Nova2sDashboard::clear_error(std::unique_lock<std::mute
   const auto watched = watch_at_rest(sent_at, window_ms, answered_at, &seen);
   const double mode = seen ? static_cast<double>(seen->robot_mode) : kNan;
   if (watched == Watch::kMovedAndStopSent) {
-    return unconfirmed({RequestResult::kMovedAfterClear, mode, 0});
+    return {RequestResult::kMovedAfterClear, mode, 0};
   }
   if (watched == Watch::kNotSeen || !seen) {
     // Unwatched after a clear, answered or not: whatever it released may be moving now.
@@ -494,8 +490,8 @@ Nova2sDashboard::Outcome Nova2sDashboard::clear_error(std::unique_lock<std::mute
       outcome_name(r.outcome).c_str(),
       stop.outcome == DashboardLink::Outcome::kAnswered && stop.reply.error_id == 0 ?
       "was accepted" : "was NOT accepted");
-    return unconfirmed({r.outcome == DashboardLink::Outcome::kAnswered ?
-             RequestResult::kNoFeedback : RequestResult::kNoAnswer, mode, 0});
+    return {r.outcome == DashboardLink::Outcome::kAnswered ?
+      RequestResult::kNoFeedback : RequestResult::kNoAnswer, mode, 0};
   }
   if (r.outcome != DashboardLink::Outcome::kAnswered) {
     RCLCPP_ERROR(logger_, "ClearError(): %s", outcome_name(r.outcome).c_str());
