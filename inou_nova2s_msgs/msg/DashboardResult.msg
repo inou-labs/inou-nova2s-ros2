@@ -11,7 +11,8 @@ uint8 WRONG_STATE=7
 uint8 MOVING=8
 uint8 ALARM=9
 uint8 CONTROLLER_REFUSED=10
-# No reply in time: it may or may not have run. The port is unusable until reconfigured.
+# No reply in time: it may or may not have run (read the state to know). The next request
+# opens a new connection.
 uint8 NO_ANSWER=11
 uint8 NOT_REACHED=12
 uint8 STILL_IN_ALARM=13

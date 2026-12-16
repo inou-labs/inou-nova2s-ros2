@@ -20,6 +20,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <memory>
+#include <cstdint>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -70,6 +71,7 @@ private:
   struct Pending
   {
     double seq = 0.0;
+    std::uint64_t activation = 0;  // which activation took it: a seq may come again after one
     Kind kind = Kind::kEnable;
     double terminal = 0.0;
     double value = 0.0;
@@ -89,6 +91,7 @@ private:
   std::condition_variable answered_;
   std::optional<Pending> pending_;  // mutex_
   double next_seq_ = 0.0;           // mutex_
+  std::uint64_t activation_ = 0;    // mutex_; counts activations
   std::atomic<bool> active_{false};
 
   rclcpp::Service<inou_nova2s_msgs::srv::Power>::SharedPtr enable_, disable_, clear_error_;

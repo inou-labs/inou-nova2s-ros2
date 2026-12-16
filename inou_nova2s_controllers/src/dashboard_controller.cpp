@@ -45,13 +45,13 @@ std::string meaning_of(std::uint8_t code)
     case DashboardResult::BUSY: return "another request had not finished; this one was not sent";
     case DashboardResult::INVALID: return "invalid: unknown kind, terminal outside the cell's, or a level not 0/1";
     case DashboardResult::ARM_SERVOING: return "the arm hardware is active (servoing); deactivate it first";
-    case DashboardResult::PORT_UNUSABLE: return "the command port is not usable; configure the hardware again";
+    case DashboardResult::PORT_UNUSABLE: return "the command port could not be opened; the next request tries again";
     case DashboardResult::NO_FEEDBACK: return "no fresh 30004 packet";
     case DashboardResult::WRONG_STATE: return "not in the state this changes (enable from DISABLED, disable from ENABLE, clear in an alarm)";
     case DashboardResult::MOVING: return "the arm is moving";
     case DashboardResult::ALARM: return "the controller is in an alarm; clear it first";
     case DashboardResult::CONTROLLER_REFUSED: return "the controller refused it (error_id)";
-    case DashboardResult::NO_ANSWER: return "no reply in time: it may or may not have run; the port is unusable until the hardware is configured again";
+    case DashboardResult::NO_ANSWER: return "no reply in time: it may or may not have run (read the state to know); the next request opens a new connection";
     case DashboardResult::NOT_REACHED: return "taken, but the mode asked for was not seen in time (value: the mode seen)";
     case DashboardResult::STILL_IN_ALARM: return "ClearError() was taken but the alarm is still there";
     case DashboardResult::MOVED_AFTER_CLEAR: return "the arm moved after ClearError(); Stop() was sent; whether it stopped is unknown";
@@ -162,6 +162,7 @@ CallbackReturn DashboardController::on_activate(const rclcpp_lifecycle::State &)
   const double held = command_interfaces_[kCmdSeq].get_value();
   next_seq_ = std::max(std::isfinite(done) ? done : 0.0, std::isfinite(held) ? held : 0.0) + 1.0;
   pending_.reset();
+  ++activation_;
   published_once_ = false;
   active_ = true;
   return CallbackReturn::SUCCESS;
@@ -203,22 +204,30 @@ DashboardResult DashboardController::ask(Kind kind, int terminal, double value)
   }
   Pending p;
   p.seq = next_seq_;
+  p.activation = activation_;
   next_seq_ += 1.0;
   p.kind = kind;
   p.terminal = terminal;
   p.value = value;
   pending_ = p;
   const double seq = p.seq;
-  const bool got = answered_.wait_for(
-    lock, answer_timeout_, [&] {return pending_ && pending_->seq == seq && pending_->answered;});
-  if (got) {
+  const std::uint64_t activation = p.activation;
+  // Ours only while both match: after a deactivation and an activation another request may
+  // stand in pending_, even with the same seq. It is never ours to read or to clear.
+  auto mine = [&] {
+      return pending_ && pending_->seq == seq && pending_->activation == activation;
+    };
+  answered_.wait_for(lock, answer_timeout_, [&] {return !mine() || pending_->answered;});
+  if (mine() && pending_->answered) {
     out = pending_->result;
   } else {
     // It may have been written and may still run: unknown, never "not sent".
     out.code = DashboardResult::NOT_ANSWERED_BY_HARDWARE;
     out.error_id = 0;
   }
-  pending_.reset();
+  if (mine()) {
+    pending_.reset();
+  }
   out.meaning = meaning_of(out.code);
   RCLCPP_INFO(
     get_node()->get_logger(), "Request %.0f (kind %d): %s", seq, static_cast<int>(kind),

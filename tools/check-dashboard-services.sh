@@ -24,8 +24,6 @@ set +u
 source "${WS}/install/setup.bash"
 set -u
 
-DP=39999
-FP=40004
 WORK="$(mktemp -d)"
 cleanup() {
   for pid in ${PIDS:-}; do kill "${pid}" 2>/dev/null || true; done
@@ -35,9 +33,30 @@ cleanup() {
 trap cleanup EXIT
 PIDS=""
 
-"${WS}/build/inou_nova2s_driver/fake_nova2s_server" "${DP}" "${FP}" > "${WORK}/fake.log" 2>&1 &
-PIDS="$PIDS $!"
-sleep 0.5
+# Ports the kernel picks (0), so none is one already taken by something else. The fake says
+# which it bound; nothing is started until it has, and the ports used are those it said. A
+# port it bound is its own (no SO_REUSEPORT), so every connection to it reaches the fake.
+"${WS}/build/inou_nova2s_driver/fake_nova2s_server" 0 0 > "${WORK}/fake.log" 2>&1 &
+FAKE=$!
+PIDS="$PIDS ${FAKE}"
+DP=""
+FP=""
+for _ in $(seq 1 100); do
+  line="$(grep -m1 '^FAKE Nova 2s (not a robot) on 127.0.0.1: commands ' "${WORK}/fake.log" || true)"
+  if [[ -n "${line}" ]]; then
+    DP="$(sed -E 's/.*commands ([0-9]+), feedback ([0-9]+)$/\1/' <<< "${line}")"
+    FP="$(sed -E 's/.*commands ([0-9]+), feedback ([0-9]+)$/\2/' <<< "${line}")"
+    break
+  fi
+  if ! kill -0 "${FAKE}" 2>/dev/null; then break; fi
+  sleep 0.1
+done
+if [[ ! "${DP}" =~ ^[1-9][0-9]*$ || ! "${FP}" =~ ^[1-9][0-9]*$ ]] || ! kill -0 "${FAKE}" 2>/dev/null; then
+  echo "refusing: the fake controller did not start (nothing else is started):" >&2
+  cat "${WORK}/fake.log" >&2
+  exit 2
+fi
+echo "fake controller on 127.0.0.1: commands ${DP}, feedback ${FP}"
 
 python3 "${HERE}/dashboard_check_description.py" "${DP}" "${FP}" > "${WORK}/robot.urdf"
 cat > "${WORK}/controllers.yaml" <<YAML
