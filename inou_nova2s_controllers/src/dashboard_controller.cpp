@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <limits>
+#include <type_traits>
 #include <vector>
 
 #include "rclcpp/version.h"
@@ -19,6 +20,19 @@ namespace
 constexpr double kNan = std::numeric_limits<double>::quiet_NaN();
 
 // Command interfaces, in the order claimed.
+// Writes a command interface and says whether it was written. Jazzy's set_value says so;
+// Humble's returns nothing and cannot fail.
+template<typename Interface>
+bool put(Interface & interface, double value)
+{
+  if constexpr (std::is_same_v<decltype(interface.set_value(value)), bool>) {
+    return interface.set_value(value);
+  } else {
+    interface.set_value(value);
+    return true;
+  }
+}
+
 // The largest request number the hardware takes (Nova2sDashboard): 2^53 - 1.
 constexpr double kLargestSeq = 9007199254740991.0;
 const std::vector<std::string> kCommands = {
@@ -249,11 +263,16 @@ controller_interface::return_type DashboardController::update(
   std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
   if (lock.owns_lock() && pending_ && !pending_->answered) {
     if (!pending_->written) {
-      (void)command_interfaces_[kCmdKind].set_value(static_cast<double>(pending_->kind));
-      (void)command_interfaces_[kCmdTerminal].set_value(pending_->terminal);
-      (void)command_interfaces_[kCmdValue].set_value(pending_->value);
-      (void)command_interfaces_[kCmdSeq].set_value(pending_->seq);  // last: it starts it
-      pending_->written = true;
+      // request_seq starts it, so it is written only once kind, terminal and value all are:
+      // a kind left from before must never run under a new number (Codex, on #2 and #3, round 8).
+      // Not written this cycle is tried again the next.
+      if (put(command_interfaces_[kCmdKind], static_cast<double>(pending_->kind)) &&
+        put(command_interfaces_[kCmdTerminal], pending_->terminal) &&
+        put(command_interfaces_[kCmdValue], pending_->value) &&
+        put(command_interfaces_[kCmdSeq], pending_->seq))
+      {
+        pending_->written = true;
+      }
     } else if (state(kDone) == pending_->seq) {
       const double code = state(kResult);
       pending_->result.code = std::isfinite(code) && code >= 0 && code < 100 ?
