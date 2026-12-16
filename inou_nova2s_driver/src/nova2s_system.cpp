@@ -225,6 +225,22 @@ CallbackReturn Nova2sSystem::on_activate(const rclcpp_lifecycle::State &)
     return CallbackReturn::FAILURE;
   }
   std::unique_lock<std::mutex> link_lock(link_->mutex);
+  if (link_->servoing) {
+    RCLCPP_ERROR(logger_, "Not activating: another arm component servos on this controller");
+    return CallbackReturn::FAILURE;
+  }
+  {
+    // Closed or poisoned (a lost reply, the dashboard's or ours): opened anew, as any request.
+    std::string why;
+    if (!open_shared_link(
+        *link_, config_.robot_ip, config_.dashboard_port, config_.connect_timeout_ms, &why))
+    {
+      RCLCPP_ERROR(logger_, "Not activating: command port %u: %s", config_.dashboard_port, why.c_str());
+      return CallbackReturn::FAILURE;
+    }
+  }
+  // Judged from a packet that arrives after the port is open, so a reconnection's time (an
+  // alarm or a pendant change during it) is not left out of what is judged.
   sample = feedback_.wait_newer(Clock::now(), config_.stale_after_ms);
   if (!sample) {
     RCLCPP_ERROR(logger_, "Not activating: no feedback packet after taking the command port");
@@ -261,20 +277,6 @@ CallbackReturn Nova2sSystem::on_activate(const rclcpp_lifecycle::State &)
       RCLCPP_ERROR(
         logger_, "Not activating: %s is at %.3f deg, outside its travel [%.3f, %.3f]",
         info_.joints[i].name.c_str(), at_deg, m.min_deg, m.max_deg);
-      return CallbackReturn::FAILURE;
-    }
-  }
-  if (link_->servoing) {
-    RCLCPP_ERROR(logger_, "Not activating: another arm component servos on this controller");
-    return CallbackReturn::FAILURE;
-  }
-  {
-    // Closed or poisoned (a lost reply, the dashboard's or ours): opened anew, as any request.
-    std::string why;
-    if (!open_shared_link(
-        *link_, config_.robot_ip, config_.dashboard_port, config_.connect_timeout_ms, &why))
-    {
-      RCLCPP_ERROR(logger_, "Not activating: command port %u: %s", config_.dashboard_port, why.c_str());
       return CallbackReturn::FAILURE;
     }
   }
