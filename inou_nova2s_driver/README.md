@@ -1,28 +1,95 @@
 # inou_nova2s_driver
 
-Dobot Nova 2s の実機用 ros2_control ハードウェアインターフェース
-（`inou_nova2s_driver/Nova2sSystem`）。
+Dobot Nova 2s の実機用 ros2_control ハードウェアインターフェース。同じコントローラに2つのコンポーネントを置く。
 
-- 指令は 29999 に `ServoJ` を周期ごとに送る。
-- 状態は 30004 の 8 ms のパケットから読む。
+- **`inou_nova2s_driver/Nova2sSystem`（腕）**
+  - 指令は 29999 に `ServoJ` を周期ごとに送る。
+  - 状態は 30004 の 8 ms のパケットから読む。
+- **`inou_nova2s_driver/Nova2sDashboard`（ダッシュボード）**
+  - 有効化・無効化・アラーム解除・デジタル IO を GPIO のコマンドインタフェースで受ける。
+  - 安全状態を 30004 から GPIO の状態インタフェースに出す。
 
 設計・根拠・確かめ方は [`docs/nova2s-driver-design.md`](../docs/nova2s-driver-design.md) にある。
 
 > **実機ではまだ一度も動かしていない。** 確かめたのは、`test/fake_nova2s.cpp` の偽のコントローラを
 > 相手にしたときの振る舞いだけである。実機での最初の動作は人の承認ゲートにあたる。
 
-## 送らないもの
+## 29999 は2つのコンポーネントで1本
 
-`EnableRobot()`・`DisableRobot()`・`ClearError()`・`RequestControl()` は、どの経路からも送らない。
+Nova 2s の 29999 は、クライアントを1つしか受けない。2本目には `IP:Port has been occupied` と言って閉じる。
+移動・停止・電源・アラーム・IO はすべてこの1本に載る。
 
-人がペンダントで次のことをしてから起動する。
+UR のドライバは、ダッシュボードを別のポートの別のクライアントにしている。Nova 2s ではそれができないので、
+2つのコンポーネントは同じプロセスの中で1本の接続を共有する（`shared_link.hpp`）。
 
-- TCP/IP 制御モードにする
-- 有効化する
-- アラームを解除する
+ダッシュボードを腕と別のコンポーネントにした理由：
+- ros2_control では、inactive のハードウェアのコマンドインタフェースをコントローラが使えない。
+- 電源は、腕が inactive の間に入れる。手順は「有効化 → 腕を activate → 動かす」になる。
 
-29999 はクライアントを1つしか受けない。DobotStudio Pro、Inou Robot Studio の `nova2s` アダプタ、Dobot の
-ROS ドライバは閉じておく。
+DobotStudio Pro、Inou Robot Studio の `nova2s` アダプタ、Dobot の ROS ドライバは閉じておく。
+
+## 送るもの・送らないもの
+
+- 腕（`Nova2sSystem`）は、`EnableRobot()`・`DisableRobot()`・`ClearError()`・`RequestControl()` をどの経路からも送らない。
+  動かせない状態（無効・アラーム・動作中）なら activate を断るだけ。
+- ダッシュボードは、要求されたときだけ `EnableRobot()`・`DisableRobot()`・`ClearError()` を送る。
+  - 腕が servo している（active）間は何も送らない。
+  - 腕が動いている間は何も送らない。
+  - 有効化は DISABLED から、無効化は ENABLE からだけ送る。
+  - アラーム解除はアラーム中だけ送る。解除は有効化しない。
+- `RequestControl()` はどこからも送らない。TCP/IP 制御モードにするのは人で、ペンダントで行う。
+- どの文も再送しない。応答が無ければ「送ったかどうか分からない」と答え、その接続は捨てる。
+  次の要求（または腕の activate）が新しい接続を開く（UR ドライバと同じ）。腕の ERROR で閉じた接続も同じ。
+  効いたかどうかは 30004 の状態で見る。
+
+## ダッシュボードの GPIO
+
+接頭辞は `<ros2_control name>` で、たとえば `nova2s_dashboard/request_seq` になる。
+
+| 種類 | 名前 | 意味 |
+|---|---|---|
+| command | `request_seq` | 前より大きい整数（2^53−1 まで）を書くと要求が始まる |
+| command | `request_kind` | 1 有効化、2 無効化、3 アラーム解除、4 出力を設定、5 出力を読む、6 入力を読む |
+| command | `request_terminal` | IO の端子（1 から） |
+| command | `request_value` | 出力を設定するときの 0／1 |
+| state | `request_done` | 最後に終わった要求の `request_seq` |
+| state | `request_result` | `RequestResult`（`nova2s_dashboard.hpp`）。1 が完了で、ほかは断った理由・分からない理由 |
+| state | `request_value` | 電源の要求の後に 30004 で見た RobotMode、または読んだ IO の値 |
+| state | `request_error_id` | コントローラが断ったときの ErrorID |
+| state | `request_busy` | 前の要求が終わる前に来たので断った要求の `request_seq`。結果の欄とは別に持つ |
+| state | `robot_mode`・`enable_status`・`running_status`・`error_status`・`collision_state`・`safety_state`・`feedback_age_ms` | 30004 の最新のパケット。`stale_after_ms` より古ければ NaN |
+
+要求の扱い：
+- 要求は1つずつ。前の要求が終わる前に来た要求は待たせず、断る（`request_busy`）。
+- ダッシュボードを deactivate すると、それ以後の要求は受けない。受けてまだ始めていない要求は始めない。
+  始めた要求は、終わるまで見届けてから deactivate を返す。
+- 結果は、送った後に 30004 で見た状態で言う。電源の要求は `power_timeout_ms` の間、モードが変わるのを見る。
+  アラーム解除は、文を送る前から 30004 のパケットを1つ残らず見る。
+  - 腕が動いたら `Stop()` を送る。ただし `Stop()` を送れるのは `ClearError()` の応答を待ち終えた後で、
+    待つのは最長 `reply_timeout_ms`（接続が1本で、文は1つずつしか送れない）。応答が来ていなくても送る。
+  - 見ている間にパケットが `stale_after_ms` より空いたら、やはり `Stop()` を1回送り、分からないと答える。
+- 独自のロックはかけない（2026-12-16 ユーザー決定：UR ドライバに合わせ、ROS の標準の扱いにする）。
+  - 応答が来なかったら `no_answer` と答え、その接続は使わない。次の要求（または腕の activate）が新しくつなぎ直す。
+    新しい接続には遅れた応答が混ざらない。文が効いたかどうかは 30004 の状態で分かる。
+  - 腕の 30004 が途切れたときは、`Stop()` を送って `read()` が ERROR を返す。ros2_control が `on_error` に入れ、
+    controller manager から設定し直して戻す（ros2_control の標準の道筋）。
+- 同じコントローラの腕のコンポーネントが2つあれば、servo できるのは1つだけ。止めたと言えるのも、servo している本人だけ。
+- 出力を設定したら `GetDO` で読み返す。
+
+`request_seq` を書いてサービスにするコントローラは、まだ無い（次の PR）。
+
+<hardware> の項目は次のとおり。端子の数には既定値が無い。制御盤ごとに違うため。
+
+| 項目 | 意味 |
+|---|---|
+| `robot_ip` | |
+| `dashboard_port`・`feedback_port` | |
+| `connect_timeout_ms` | |
+| `reply_timeout_ms` | IO と `Stop()` の応答を待つ時間 |
+| `power_timeout_ms` | 電源・解除の応答を待つ時間と、その後に状態を見る時間 |
+| `stale_after_ms` | |
+| `at_rest_below_deg_s` | |
+| `outputs`・`inputs` | 端子の数 |
 
 ## 使い方
 

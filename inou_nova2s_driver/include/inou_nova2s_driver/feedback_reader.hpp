@@ -31,8 +31,10 @@ class FeedbackReader
 public:
   ~FeedbackReader();
 
+  // A read that returns more than held_up_after_ms after the one before means this thread was
+  // held up; what it then reads is history only, never latest(). Give it stale_after_ms.
   bool start(const std::string & host, std::uint16_t port, int connect_timeout_ms,
-    std::string * why);
+    std::string * why, int held_up_after_ms = 100);
   void stop();
 
   // The newest packet, or nullopt if none has come yet.
@@ -40,6 +42,24 @@ public:
   // Waits until a packet newer than `after` arrives, up to timeout_ms.
   std::optional<FeedbackSample> wait_newer(
     std::chrono::steady_clock::time_point after, int timeout_ms) const;
+
+  // Watching every packet from a moment on, not only the newest: whether ANY showed the arm
+  // moving, and the longest silence. A motion that starts and ends between two looks at
+  // latest() is still seen (Codex, on #2). `at_rest_below_deg_s` as Nova2sDashboard's.
+  struct SinceMark
+  {
+    bool moved = false;            // RunningStatus non-zero, or a joint at or above the threshold
+    double longest_gap_ms = 0.0;   // from the mark to the first packet, between packets, to now
+    std::uint64_t packets = 0;
+    std::optional<Feedback> last;
+    std::chrono::steady_clock::time_point last_at{};  // when `last` arrived
+    // The reading thread has counted everything it read before this moment.
+    std::chrono::steady_clock::time_point counted_before{};
+  };
+  void mark(double at_rest_below_deg_s);
+  // Packets read after `end` no longer count, and the silence is measured up to it.
+  void end_window_at(std::chrono::steady_clock::time_point end);
+  SinceMark since_mark() const;
 
   bool connected() const {return connected_.load();}
   std::string last_problem() const;
@@ -50,11 +70,17 @@ private:
 
   TcpSocket socket_;
   std::thread thread_;
+  std::chrono::milliseconds held_up_after_{100};
   std::atomic<bool> running_{false};
   std::atomic<bool> connected_{false};
   std::atomic<std::uint64_t> packets_{0};
   mutable std::mutex mutex_;
   std::optional<FeedbackSample> latest_;
+  bool marking_ = false;
+  double mark_threshold_deg_s_ = 0.0;
+  std::chrono::steady_clock::time_point last_arrival_{};
+  std::chrono::steady_clock::time_point window_end_ = std::chrono::steady_clock::time_point::max();
+  SinceMark since_mark_;
   std::string problem_;
 };
 

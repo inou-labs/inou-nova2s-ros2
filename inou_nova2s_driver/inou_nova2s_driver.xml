@@ -4,7 +4,16 @@
          base_class_type="hardware_interface::SystemInterface">
     <description>
       The real Dobot Nova 2s: ServoJ on 29999, state from the 30004 feedback. Never sends
-      EnableRobot, ClearError or RequestControl.
+      EnableRobot, DisableRobot, ClearError or RequestControl.
+    </description>
+  </class>
+  <class name="inou_nova2s_driver/Nova2sDashboard"
+         type="inou_nova2s_driver::Nova2sDashboard"
+         base_class_type="hardware_interface::SystemInterface">
+    <description>
+      The Nova 2s's power, alarm, digital IO and safety state as GPIO, on the same 29999
+      connection as Nova2sSystem. Sends EnableRobot, DisableRobot and ClearError only when a
+      request asks, and nothing while the arm is servoing. Never RequestControl.
     </description>
   </class>
 </library>

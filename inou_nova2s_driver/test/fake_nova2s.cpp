@@ -101,6 +101,25 @@ void FakeNova2s::move_by_itself(const std::array<double, 6> & target, double t_s
   queue_.push_back(Segment{next_id_++, target, t_s});
 }
 
+void FakeNova2s::set_enabled(bool enabled)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  enabled_ = enabled;
+  enabled_next_ = enabled;
+}
+
+void FakeNova2s::set_input(int terminal, bool on)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  inputs_.at(static_cast<std::size_t>(terminal)) = on;
+}
+
+bool FakeNova2s::output(int terminal) const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  return outputs_.at(static_cast<std::size_t>(terminal));
+}
+
 std::vector<std::string> FakeNova2s::sentences() const
 {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -158,6 +177,7 @@ void FakeNova2s::serve_dashboard(int fd)
       int delay_ms = 0;
       if (sentence.rfind("ServoJ(", 0) == 0) {delay_ms = knobs.servoj_reply_delay_ms;}
       if (sentence == "Stop()") {delay_ms = knobs.stop_reply_delay_ms;}
+      if (sentence == "ClearError()") {delay_ms = knobs.clear_reply_delay_ms;}
       std::string text = answer(sentence, &reply);
       if (!reply) {continue;}
       if (delay_ms > 0) {
@@ -176,8 +196,7 @@ std::string FakeNova2s::answer(const std::string & sentence, bool * reply)
   sentences_.push_back(sentence);
   if (knobs.not_tcp_mode) {return "Control Mode Is Not Tcp";}
   if (sentence == "RobotMode()") {
-    std::uint64_t mode = forced_mode_ ? forced_mode_ : alarm_ ? 9 :
-      (segment_active_ || !queue_.empty()) ? 7 : 5;
+    std::uint64_t mode = mode_now();
     return "0,{" + std::to_string(mode) + "},RobotMode();";
   }
   if (sentence == "Stop()") {
@@ -189,7 +208,64 @@ std::string FakeNova2s::answer(const std::string & sentence, bool * reply)
     qd_.fill(0.0);
     return "0,{},Stop();";
   }
+  if (sentence == "EnableRobot()" || sentence == "DisableRobot()") {
+    const bool on = sentence == "EnableRobot()";
+    if (knobs.power_error_id != 0) {
+      return std::to_string(knobs.power_error_id.load()) + ",{}," + sentence + ";";
+    }
+    enabled_next_ = on;
+    enabled_changes_at_ = std::chrono::steady_clock::now() +
+      std::chrono::milliseconds(knobs.mode_change_delay_ms.load());
+    if (knobs.mode_change_delay_ms == 0) {enabled_ = on;}
+    if (knobs.swallow_power) {
+      *reply = false;
+      return "";
+    }
+    return "0,{}," + sentence + ";";
+  }
+  if (sentence == "ClearError()") {
+    if (!knobs.clear_leaves_alarm) {alarm_ = false;}
+    if (knobs.clear_starts_motion) {
+      auto target = q_;
+      target[0] += 5.0;
+      queue_.push_back(Segment{next_id_++, target, knobs.clear_motion_ms / 1000.0});
+    }
+    if (knobs.silence_after_clear_ms >= 0) {
+      silent_from_ = std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(knobs.silence_after_clear_ms.load());
+    }
+    if (knobs.swallow_clear) {
+      *reply = false;
+      return "";
+    }
+    return "0,{},ClearError();";
+  }
+  auto terminal_of = [&](const std::string & s, std::size_t at) -> int {
+      auto n = parse_number(s.substr(at, s.find_first_of(",)", at) - at));
+      return n ? static_cast<int>(*n) : -1;
+    };
+  if (sentence.rfind("DOInstant(", 0) == 0) {
+    int t = terminal_of(sentence, 10);
+    auto comma = sentence.find(',');
+    int v = terminal_of(sentence, comma + 1);
+    if (t < 1 || t > 16 || (v != 0 && v != 1)) {return "-6,{}," + sentence + ";";}
+    outputs_[static_cast<std::size_t>(t)] = v == 1;
+    return "0,{}," + sentence + ";";
+  }
+  if (sentence.rfind("GetDO(", 0) == 0) {
+    int t = terminal_of(sentence, 6);
+    if (t < 1 || t > 16) {return "-6,{}," + sentence + ";";}
+    bool v = outputs_[static_cast<std::size_t>(t)] != knobs.do_readback_wrong.load();
+    return std::string("0,{") + (v ? "1" : "0") + "}," + sentence + ";";
+  }
+  if (sentence.rfind("DI(", 0) == 0) {
+    int t = terminal_of(sentence, 3);
+    if (t < 1 || t > 16) {return "-6,{}," + sentence + ";";}
+    return std::string("0,{") + (inputs_[static_cast<std::size_t>(t)] ? "1" : "0") + "}," +
+           sentence + ";";
+  }
   if (sentence.rfind("ServoJ(", 0) == 0) {
+    if (!enabled_) {return "-1,{}," + sentence + ";";}
     if (knobs.servoj_error_id != 0) {
       return std::to_string(knobs.servoj_error_id.load()) + ",{}," + sentence + ";";
     }
@@ -238,12 +314,18 @@ void FakeNova2s::accept_feedback()
     next += std::chrono::milliseconds(8);
     std::this_thread::sleep_until(next);
     if (knobs.feedback_paused) {continue;}
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (std::chrono::steady_clock::now() >= silent_from_) {continue;}
+    }
     Feedback f;
     std::vector<int> clients;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       const bool moving = segment_active_ || !queue_.empty();
-      f.robot_mode = forced_mode_ ? forced_mode_ : alarm_ ? 9 : moving ? 7 : 5;
+      f.robot_mode = mode_now();
+      f.enable_status = enabled_ ? 1 : 0;
+      f.safety_state = static_cast<std::uint8_t>(knobs.safety_state.load());
       f.q_actual_deg = q_;
       f.qd_actual_deg_s = qd_;
       const auto now = std::chrono::steady_clock::now();
@@ -254,7 +336,6 @@ void FakeNova2s::accept_feedback()
         f.q_actual_deg = past_.front().q;
         f.qd_actual_deg_s = past_.front().qd;
       }
-      f.enable_status = 1;
       f.running_status = moving ? 1 : 0;
       f.error_status = alarm_ ? 1 : 0;
       f.robot_type = static_cast<std::uint8_t>(knobs.robot_type.load());
@@ -268,12 +349,27 @@ void FakeNova2s::accept_feedback()
   }
 }
 
+std::uint64_t FakeNova2s::robot_mode() const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  return mode_now();
+}
+
+std::uint64_t FakeNova2s::mode_now() const
+{
+  if (forced_mode_) {return forced_mode_;}
+  if (alarm_) {return 9;}
+  if (!enabled_) {return 4;}
+  return (segment_active_ || !queue_.empty()) ? 7 : 5;
+}
+
 void FakeNova2s::simulate()
 {
   while (on_) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
     std::lock_guard<std::mutex> lock(mutex_);
     auto now = std::chrono::steady_clock::now();
+    if (enabled_ != enabled_next_ && now >= enabled_changes_at_) {enabled_ = enabled_next_;}
     if (!segment_active_) {
       if (queue_.empty()) {
         qd_.fill(0.0);

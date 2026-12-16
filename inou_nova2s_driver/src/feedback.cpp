@@ -84,6 +84,7 @@ std::optional<Feedback> decode_feedback(
   f.error_status = at<std::uint8_t>(bytes, feedback_at::kErrorStatus);
   f.robot_type = at<std::uint8_t>(bytes, feedback_at::kRobotType);
   f.collision_state = at<std::uint8_t>(bytes, feedback_at::kCollisionState);
+  f.safety_state = at<std::uint8_t>(bytes, feedback_at::kSafetyState);
   f.current_command_id = at<std::uint64_t>(bytes, feedback_at::kCurrentCommandId);
   return f;
 }
@@ -116,6 +117,7 @@ void encode_feedback(const Feedback & f, std::uint8_t * out)
   put<std::uint8_t>(out, feedback_at::kErrorStatus, f.error_status);
   put<std::uint8_t>(out, feedback_at::kRobotType, f.robot_type);
   put<std::uint8_t>(out, feedback_at::kCollisionState, f.collision_state);
+  put<std::uint8_t>(out, feedback_at::kSafetyState, f.safety_state);
   put<std::uint64_t>(out, feedback_at::kCurrentCommandId, f.current_command_id);
 }
 

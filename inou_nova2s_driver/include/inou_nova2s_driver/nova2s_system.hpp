@@ -4,7 +4,9 @@
 //   JTC <--read()--- [latest packet]  <-- reader thread <- 1440 B / 8 ms -- 30004 (read only)
 //
 // read() and write() never touch a socket. Never sent from here, by any path:
-// EnableRobot(), DisableRobot(), ClearError(), RequestControl() — those are a person's acts.
+// EnableRobot(), DisableRobot(), ClearError(), RequestControl(). The first three are sent only
+// by the dashboard (Nova2sDashboard) when asked, and never while this arm is servoing;
+// RequestControl() by nothing. 29999 is shared with the dashboard (shared_link.hpp).
 #ifndef INOU_NOVA2S_DRIVER__NOVA2S_SYSTEM_HPP_
 #define INOU_NOVA2S_DRIVER__NOVA2S_SYSTEM_HPP_
 
@@ -20,6 +22,7 @@
 #include "inou_nova2s_driver/config.hpp"
 #include "inou_nova2s_driver/dashboard_link.hpp"
 #include "inou_nova2s_driver/feedback_reader.hpp"
+#include "inou_nova2s_driver/shared_link.hpp"
 #include "inou_nova2s_driver/servo_policy.hpp"
 #include "hardware_interface/system_interface.hpp"
 #include "rclcpp/rclcpp.hpp"
@@ -66,6 +69,13 @@ private:
   void end_servo_thread();
   void stop_if_commanded(const std::string & because);
   std::string judge_feedback(const FeedbackSample & sample, bool commanding) const;
+  // One call on the shared command port, holding its mutex for the call only.
+  DashboardLink::Result call(const std::string & command, int timeout_ms);
+  // The arm no longer owns the port: lets the dashboard use it again.
+  void done_servoing();
+  // Lets go of the shared link; closes the connection when `close` (after an error, or when it
+  // is out of step), so whoever uses it next opens a new one.
+  void release_link(bool close);
 
   rclcpp::Logger logger_ = rclcpp::get_logger("Nova2sSystem");
   DriverConfig config_;
@@ -75,7 +85,7 @@ private:
   std::array<double, 6> position_commands_rad_{};
 
   FeedbackReader feedback_;
-  DashboardLink dashboard_;
+  std::shared_ptr<SharedLink> link_;  // non-null from on_configure to on_cleanup, commanding only
 
   std::thread servo_thread_;
   std::atomic<bool> servo_running_{false};

@@ -5,6 +5,7 @@
 #include <set>
 
 #include "inou_nova2s_driver/dashboard.hpp"
+#include "inou_nova2s_driver/nova2s_dashboard.hpp"
 
 namespace inou_nova2s_driver
 {
@@ -179,6 +180,33 @@ std::optional<DriverConfig> parse_config(
       return refuse(j.where + "must have exactly the position and velocity state interfaces");
     }
   }
+  return c;
+}
+
+std::optional<DashboardConfig> parse_dashboard_config(
+  const hardware_interface::HardwareInfo & info, std::string * why)
+{
+  auto refuse = [why](const std::string & reason) -> std::optional<DashboardConfig> {
+      if (why) {*why = reason;}
+      return std::nullopt;
+    };
+  if (!info.joints.empty() || !info.sensors.empty()) {
+    return refuse("the dashboard has no joints or sensors; the arm is a component of its own");
+  }
+  DashboardConfig c;
+  Reader hw{info.hardware_parameters, "<hardware> ", ""};
+  if (auto v = hw.text("robot_ip")) {c.robot_ip = *v;}
+  c.dashboard_port = hw.port("dashboard_port", 29999);
+  c.feedback_port = hw.port("feedback_port", 30004);
+  if (auto v = hw.integer("connect_timeout_ms", 100, 30000)) {c.connect_timeout_ms = *v;}
+  if (auto v = hw.integer("reply_timeout_ms", 1, 1000)) {c.reply_timeout_ms = *v;}
+  if (auto v = hw.integer("power_timeout_ms", 100, 10000)) {c.power_timeout_ms = *v;}
+  if (auto v = hw.integer("stale_after_ms", 9, 1000)) {c.stale_after_ms = *v;}
+  if (auto v = hw.number("at_rest_below_deg_s", 0.001, 10.0)) {c.at_rest_below_deg_s = *v;}
+  // How many terminals the control box has is not published for the model, only per box.
+  if (auto v = hw.integer("outputs", 0, 64)) {c.outputs = *v;}
+  if (auto v = hw.integer("inputs", 0, 64)) {c.inputs = *v;}
+  if (!hw.problem.empty()) {return refuse(hw.problem);}
   return c;
 }
 

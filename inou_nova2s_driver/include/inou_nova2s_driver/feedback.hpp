@@ -37,6 +37,9 @@ constexpr std::size_t kErrorStatus = 1029;      // char
 constexpr std::size_t kRobotType = 1031;        // char
 constexpr std::size_t kCollisionState = 1038;   // char
 constexpr std::size_t kCurrentCommandId = 1112; // uint64
+// 安全状態: eight active-low bits (SafetyStateBit). From the vendor's 二次开发 notes, as Inou
+// Robot Studio's adapter reads it (arm-server/nova2s-feedback.ts). NOT checked on the real arm.
+constexpr std::size_t kSafetyState = 1420;      // char
 }  // namespace feedback_at
 
 // RobotMode values (interface document §3.8).
@@ -55,6 +58,20 @@ enum class RobotMode : std::uint64_t
   kCollision = 11,
 };
 
+// SafetyState (offset 1420). Each bit is ACTIVE-LOW: the condition holds when the bit is 0.
+// All eight bits 0 reads as nothing at all (an emergency stop that is also "not stopped"),
+// which a firmware that leaves the byte empty also sends, so it is treated as unreadable.
+enum class SafetyStateBit : std::uint8_t
+{
+  kEmergencyStop = 0,
+  kProtectiveStop = 1,
+  kReducedMode = 2,
+  kNotStopped = 3,
+  kMoving = 4,
+  kSystemEmergencyStop = 5,
+  kUserEmergencyStop = 6,
+};
+
 std::string robot_mode_name(std::uint64_t mode);
 
 // One packet, as the controller sent it. Axis order is the CONTROLLER's (J1..J6); the
@@ -70,6 +87,7 @@ struct Feedback
   std::uint8_t robot_type = 0;
   std::uint8_t collision_state = 0;
   std::uint64_t current_command_id = 0;
+  std::uint8_t safety_state = 0xff;  // all bits high: no stop in force
 };
 
 // Reads one whole packet starting at `bytes`. Refuses (nullopt, with `why`) anything that is

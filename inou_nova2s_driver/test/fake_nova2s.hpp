@@ -37,6 +37,17 @@ public:
     std::atomic<bool> not_tcp_mode{false};      // answer every sentence "Control Mode Is Not Tcp"
     std::atomic<int> robot_type{162};
     std::atomic<int> feedback_lag_ms{0};        // report the joints as they were this long ago
+    std::atomic<int> safety_state{0xff};        // offset 1420, active-low bits
+    std::atomic<int> power_error_id{0};         // refuse EnableRobot()/DisableRobot() with this
+    std::atomic<bool> swallow_power{false};     // run EnableRobot()/DisableRobot() but never answer
+    std::atomic<bool> clear_leaves_alarm{false};  // ClearError() is taken but the alarm stays
+    std::atomic<bool> clear_starts_motion{false}; // ClearError() resumes a queued motion
+    std::atomic<bool> do_readback_wrong{false};   // GetDO() answers the other value
+    std::atomic<int> mode_change_delay_ms{0};     // EnableRobot()/DisableRobot() take effect this late
+    std::atomic<bool> swallow_clear{false};       // run ClearError() but never answer
+    std::atomic<int> silence_after_clear_ms{-1};  // 30004 goes quiet this long after ClearError()
+    std::atomic<int> clear_reply_delay_ms{0};
+    std::atomic<int> clear_motion_ms{1000};       // how long the motion clear_starts_motion runs
   };
 
   explicit FakeNova2s(std::uint16_t dashboard_port = 0, std::uint16_t feedback_port = 0);
@@ -50,10 +61,14 @@ public:
   void set_mode(std::uint64_t mode);   // e.g. 4 (DISABLED); 0 = the fake decides (5 or 7)
   void raise_alarm();                  // ErrorStatus 1, mode 9, the queue dropped
   void move_by_itself(const std::array<double, 6> & target_deg, double t_s);  // a pendant jog
+  void set_enabled(bool enabled);      // the pendant's enable switch (mode 5 / 4)
+  void set_input(int terminal, bool on);
+  bool output(int terminal) const;
 
   std::vector<std::string> sentences() const;
   std::size_t count(const std::string & name) const;  // sentences starting with name + "("
   bool running() const;
+  std::uint64_t robot_mode() const;  // what the next packet will say
 
   Knobs knobs;
 
@@ -70,6 +85,7 @@ private:
   void accept_feedback();
   void simulate();
   std::string answer(const std::string & sentence, bool * reply);
+  std::uint64_t mode_now() const;  // with mutex_ held
 
   std::uint16_t dashboard_port_ = 0;
   std::uint16_t feedback_port_ = 0;
@@ -89,6 +105,12 @@ private:
   std::uint64_t current_id_ = 0;
   std::uint64_t forced_mode_ = 0;
   bool alarm_ = false;
+  bool enabled_ = true;
+  std::chrono::steady_clock::time_point enabled_changes_at_{};
+  bool enabled_next_ = true;
+  std::chrono::steady_clock::time_point silent_from_ = std::chrono::steady_clock::time_point::max();
+  std::array<bool, 17> outputs_{};  // 1-based
+  std::array<bool, 17> inputs_{};
   int servoj_answered_ = 0;
   std::vector<std::string> sentences_;
   std::vector<int> feedback_clients_;
