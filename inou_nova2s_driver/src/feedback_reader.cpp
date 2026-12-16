@@ -158,7 +158,9 @@ void FeedbackReader::run()
       };
     just_read = n;
     buffer.insert(buffer.end(), chunk, chunk + n);
-    consume(std::chrono::steady_clock::now());
+    // Stamped when its read returned, not when it is looked at: a pause in between makes a
+    // packet older, never newer (Codex, on #2 and #3 together, round 7).
+    consume(returned);
     // DRAIN what is already waiting before believing anything. After this thread was late
     // (scheduling, a busy machine) the socket holds a backlog, and its oldest packets would
     // otherwise be stamped "now" and read as the arm's present state (Codex, on #3).
@@ -166,10 +168,11 @@ void FeedbackReader::run()
     while (true) {
       std::size_t more = 0;
       auto drained = socket_.receive(chunk, sizeof(chunk), &more, 0);
+      const auto drained_at = std::chrono::steady_clock::now();
       if (drained != TcpSocket::Io::kOk) {break;}
       just_read = more;
       buffer.insert(buffer.end(), chunk, chunk + more);
-      consume(std::chrono::steady_clock::now());
+      consume(drained_at);
     }
     last_returned = std::chrono::steady_clock::now();
     const bool history_only = held_up;
