@@ -104,6 +104,7 @@ void FeedbackReader::run()
     // Packets are counted chunk by chunk, each stamped when the read that completed it
     // returned: a backlog read after a stall keeps its gap (Codex, on #2, round 10).
     std::optional<Feedback> newest;
+    std::chrono::steady_clock::time_point newest_at{};  // when the read that completed it returned
     std::string why;
     std::size_t just_read = 0;
     auto consume = [&](std::chrono::steady_clock::time_point arrived) {
@@ -121,7 +122,9 @@ void FeedbackReader::run()
           auto decoded = decode_feedback(buffer.data() + start, buffer.size() - start, &why);
           buffer.erase(
             buffer.begin(), buffer.begin() + start + static_cast<std::ptrdiff_t>(kFeedbackBytes));
-          const bool spread_out = arrived - partial_since > held_up_after_;
+          // Old: its read was held up, or it was long in coming. Seen for motion only; it is
+          // no present state and ends no silence (Codex, on #2 and #3 together, round 6).
+          const bool spread_out = held_up || arrived - partial_since > held_up_after_;
           // What is left came in this read, after the packet's end.
           partial_since = arrived;
           std::lock_guard<std::mutex> lock(mutex_);
@@ -129,7 +132,10 @@ void FeedbackReader::run()
             problem_ = why;
             continue;
           }
-          if (!spread_out) {newest = decoded;}
+          if (!spread_out) {
+            newest = decoded;
+            newest_at = arrived;
+          }
           // Content, count, time and gap together, and only packets read within the window.
           if (marking_ && arrived <= window_end_) {
             bool moving = decoded->running_status != 0;
@@ -170,8 +176,9 @@ void FeedbackReader::run()
     held_up = false;
     if (newest && !history_only) {
       std::lock_guard<std::mutex> lock(mutex_);
-      const auto now = std::chrono::steady_clock::now();
-      latest_ = FeedbackSample{*newest, now};
+      // Stamped when its read returned, not now: a pause between that and here makes it older,
+      // never newer (Codex, on #2 and #3 together, round 6).
+      latest_ = FeedbackSample{*newest, newest_at};
       ++packets_;
     }
   }
