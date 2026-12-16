@@ -106,6 +106,8 @@ def main():
                     DashboardResult.ARM_SERVOING)
         ok = node.arm(False)
         print(f"{'ok  ' if ok else 'FAIL'} deactivating the arm: {ok}")
+        if not ok:
+            node.failures.append("the arm did not deactivate")
         node.expect("disable after the arm stopped", node.power("disable"), DashboardResult.DONE)
     except Exception as e:  # noqa: BLE001 - the check reports, never hides
         node.failures.append(str(e))

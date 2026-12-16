@@ -19,6 +19,8 @@ namespace
 constexpr double kNan = std::numeric_limits<double>::quiet_NaN();
 
 // Command interfaces, in the order claimed.
+// The largest request number the hardware takes (Nova2sDashboard): 2^53 - 1.
+constexpr double kLargestSeq = 9007199254740991.0;
 const std::vector<std::string> kCommands = {
   "request_kind", "request_terminal", "request_value", "request_seq"};
 enum Command : std::size_t {kCmdKind, kCmdTerminal, kCmdValue, kCmdSeq};
@@ -158,9 +160,14 @@ CallbackReturn DashboardController::on_activate(const rclcpp_lifecycle::State &)
   std::lock_guard<std::mutex> lock(mutex_);
   // Greater than anything the hardware has seen: what it last finished, and what the command
   // interface still holds (the hardware ignores a number not greater than the last).
+  // Only numbers the hardware would take (whole, 0..2^53-1) count: a number left beyond them
+  // would stop the count, as adding 1 to it changes nothing (Codex, on #2 and #3, round 7).
+  auto usable = [](double v) {
+      return std::isfinite(v) && v >= 0.0 && v <= kLargestSeq && std::floor(v) == v ? v : 0.0;
+    };
   const double done = state(kDone);
   const double held = command_interfaces_[kCmdSeq].get_value();
-  next_seq_ = std::max(std::isfinite(done) ? done : 0.0, std::isfinite(held) ? held : 0.0) + 1.0;
+  next_seq_ = std::max(usable(done), usable(held)) + 1.0;
   pending_.reset();
   ++activation_;
   published_once_ = false;
