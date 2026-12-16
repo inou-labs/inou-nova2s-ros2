@@ -1,10 +1,10 @@
 # Dobot Nova 2s 実機用 ros2_control ドライバの設計
 
-`inou_nova2s_driver`（`inou_nova2s_driver/Nova2sSystem`）の設計と、その根拠、まだ確かめていないこと、
+`nova2s_driver`（`nova2s_driver/Nova2sSystem`）の設計と、その根拠、まだ確かめていないこと、
 実機での確かめ方をまとめる。2026-11-05 にユーザーへ設計を示し、「おすすめどおりで」と決まった（§6）。
 
 **このドライバは、まだ実機の Nova 2s で一度も動かしていない。** 確かめたのは、ドライバと同じリポジトリにある
-偽のコントローラ（`inou_nova2s_driver/test/fake_nova2s.cpp`）を相手にしたときの振る舞いだけである。
+偽のコントローラ（`nova2s_driver/test/fake_nova2s.cpp`）を相手にしたときの振る舞いだけである。
 実機で最初に動かすことは人の承認ゲートにあたる（§8）。
 
 ## 1. 何のためか
@@ -226,10 +226,20 @@ JTC はゴールがキャンセルされると、その時の**測った**位置
   - 塞ぐのは計画（`inou-robot-studio-ros2` の `docs/ros2-backend-plan.md`）の段階2。controller manager の load・switch を、
     ros2_control の enclave（spawner）と監督ノードだけに限り、腕の経路とダッシュボードの経路を一緒に塞ぐ。
     **実機で無人運転する前には必ず塞ぐ。**
+  - PR #2〜#4 をまとめたレビュー（2026-12-16、1〜10巡目）でも、毎巡 Blocking として挙がった。決定どおり段階2に送る。
+- **見送った指摘（Codex、PR #2〜#4 まとめの10巡目、Important）**：アラーム解除の監視で、期限を決める前に処理が止まると、
+  期限の後に始まった動きにも `Stop()` を送ることがある。送るのは止める方向の文だけで、余分に止めても危なくないので、
+  動きを見た時刻で区別することはしない。
+- **未対応の指摘（Codex、PR #2〜#4 まとめの12巡目。2026-12-16 ユーザー決定：ここでマージし、あとで扱う）**：
+  - Blocking：腕とダッシュボードで、29999 と 30004 が同じ機体を指すことを確かめていない。設定や TCP の転送を取り違えて
+    30004 が別の同型機を指すと、その機体の静止・アラームを根拠に指令を送る。今は `robot_ip` を設定で揃えるだけ。
+    実機の初回承認で、同じ機体を指すことを人が確かめる。
+  - Important：`tools/check_dashboard_services.py` が呼ぶサービスは固定名で、同じ名前空間・ドメインにある別のノードに届き得る。
+    今はループバックだけのネットワークで走らせることで防いでいる。実行ごとに固有の ROS 名前空間を使う形は、あとで入れる。
 
 ## 5. 設定
 
-- 設定ファイルの雛形：`inou_nova2s_driver/config/nova2s_hardware_template.yaml`。これを写して埋め、次のように渡す。
+- 設定ファイルの雛形：`nova2s_driver/config/nova2s_hardware_template.yaml`。これを写して埋め、次のように渡す。
   ```bash
   ros2 launch grinding_robot_bringup nova2s_bringup.launch.py use_mock_hardware:=false hardware_file:=<写したファイル>
   ```
@@ -245,11 +255,11 @@ JTC はゴールがキャンセルされると、その時の**測った**位置
 | 2 | 止まっている間 | 送らない |
 | 3 | 応答が遅れたとき | すぐ `Stop()` を試みて `ERROR`。inou-robot-studio の「遅れた応答を待つ」仕組み（`late_reply_wait_ms`）は、ServoJ の応答時間を測ってから考える |
 | 4 | Nova 2s の版 | おすすめは「最初に `GetVersion` を読む」だった。**しかし版を訊く指令は文書に無かった**（§2）。代わりに最初の ServoJ の応答で確かめる：`-10000` なら「この版は ServoJ を知らない」と言って止める。版はペンダントで人が読み、記録に残す（§7 の手順 1） |
-| 5 | 置き場所 | このリポジトリの新パッケージ `inou_nova2s_driver` |
+| 5 | 置き場所 | このリポジトリの新パッケージ `nova2s_driver` |
 
 ## 7. 確かめ方
 
-1. **機械なしのテスト**（`colcon test --packages-select inou_nova2s_driver`）：偽のコントローラを相手に、上の規則を1つずつ確かめる。偽のコントローラを単独で立てて、起動ファイル全体とアームサーバを通すこともできる（`inou_nova2s_driver/README.md`）。
+1. **機械なしのテスト**（`colcon test --packages-select nova2s_driver`）：偽のコントローラを相手に、上の規則を1つずつ確かめる。偽のコントローラを単独で立てて、起動ファイル全体とアームサーバを通すこともできる（`nova2s_driver/README.md`）。
    - 偽のコントローラは、応答の遅れ、応答の取りこぼし、ErrorID、30004 の沈黙、アラーム、ほかからの指令、2本目の接続の拒否、TCP モードでない、を起こせる。
    - 既定のテストは機械なしで走る。
    - 偽のコントローラの ServoJ は「t 秒で直線的に目標へ」動く。**実機の補間と `CurrentCommandId` の進み方は仮定である。**
@@ -281,7 +291,7 @@ JTC はゴールがキャンセルされると、その時の**測った**位置
 `docs/approval-records/` に1ファイルずつ書く。項目の下書き：
 
 ```markdown
-# Dobot Nova 2s: inou_nova2s_driver の最初の動作
+# Dobot Nova 2s: nova2s_driver の最初の動作
 
 Checked by: <名前>
 

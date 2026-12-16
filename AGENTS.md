@@ -1,11 +1,11 @@
-# inou-nova2s-ros2 開発ルール
+# nova2s-ros2 開発ルール
 
 > この文書が引用する `docs/development/*.md` は、このリポジトリには無い。ワークスペース共有の
 > ルールディレクトリで、一つ上の `../docs/development/` にある。
 
 ## 0. このリポジトリの位置づけ（2026-12-15 ユーザー決定）
 
-- Dobot Nova 2s の ROS 2 ドライバ（ros2_control のハードウェアインタフェース `inou_nova2s_driver`）。
+- Dobot Nova 2s の ROS 2 ドライバ（ros2_control のハードウェアインタフェース `nova2s_driver`）。
   **Robot Studio が持つ**（ロボットの所有は Inou Robot Studio。2026-08-30、`inou-labs/inou-xrd-flattening#7`）。
 - `inou-powder-grinding-ros2` の `grinding_nova2s_driver` を履歴ごと移した（2026-12-16、名前を変えた）。
   粉砕は、このパッケージを使う側になる。
@@ -15,7 +15,7 @@
 ## 1. 安全
 
 - **実機を動かすコマンドは、ユーザーの明示の指示なしに実行しない。** 確かめは偽のコントローラ
-  （`inou_nova2s_driver/test/fake_nova2s.cpp`）か mock で行う。偽物で通ることは実機の確認ではない。
+  （`nova2s_driver/test/fake_nova2s.cpp`）か mock で行う。偽物で通ることは実機の確認ではない。
 - `docs/development/hardware-safety-rules.md` と `docs/development/human-approval-gates.md` に従う。
 - **`RequestControl()` は送らない。** TCP/IP 制御モードにするのは部屋にいる人。
 - **`EnableRobot()`・`DisableRobot()`・`ClearError()` は、それ専用のサービスで呼ばれたときだけ送る**

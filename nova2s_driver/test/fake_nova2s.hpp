@@ -1,0 +1,129 @@
+// A FAKE Nova 2s controller on 127.0.0.1, for the tests. TEST ONLY.
+//
+// It plays what the driver relies on and what the real arm was seen to do: one client on
+// the command port (a second is told "Connection refused, IP:Port has been occupied" and
+// closed), a 1440-byte packet every 8 ms, ServoJ as a QUEUED command that moves the joints
+// linearly to its target in t seconds and carries a queue id. How the real controller
+// blends ServoJ, and what its CurrentCommandId says while streaming, are NOT known; the
+// fake's behaviour there is an assumption the bench has to check
+// (docs/nova2s-driver-design.md).
+#ifndef FAKE_NOVA2S_HPP_
+#define FAKE_NOVA2S_HPP_
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <deque>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace nova2s_driver
+{
+
+class FakeNova2s
+{
+public:
+  struct Knobs
+  {
+    std::atomic<int> servoj_reply_delay_ms{0};
+    std::atomic<int> swallow_servoj_after{-1};  // answer this many ServoJ, then run but never answer
+    std::atomic<int> servoj_error_id{0};        // answer ServoJ with this ErrorID and do not run it
+    std::atomic<int> stop_reply_delay_ms{0};
+    std::atomic<int> stop_error_id{0};          // refuse Stop() with this ErrorID (the queue runs on)
+    std::atomic<bool> feedback_paused{false};   // stop sending packets (connection stays open)
+    std::atomic<bool> not_tcp_mode{false};      // answer every sentence "Control Mode Is Not Tcp"
+    std::atomic<int> robot_type{162};
+    std::atomic<int> feedback_lag_ms{0};        // report the joints as they were this long ago
+    std::atomic<int> safety_state{0xff};        // offset 1420, active-low bits
+    std::atomic<int> power_error_id{0};         // refuse EnableRobot()/DisableRobot() with this
+    std::atomic<bool> swallow_power{false};     // run EnableRobot()/DisableRobot() but never answer
+    std::atomic<bool> clear_leaves_alarm{false};  // ClearError() is taken but the alarm stays
+    std::atomic<bool> clear_starts_motion{false}; // ClearError() resumes a queued motion
+    std::atomic<bool> do_readback_wrong{false};   // GetDO() answers the other value
+    std::atomic<int> mode_change_delay_ms{0};     // EnableRobot()/DisableRobot() take effect this late
+    std::atomic<bool> swallow_clear{false};       // run ClearError() but never answer
+    std::atomic<int> silence_after_clear_ms{-1};  // 30004 goes quiet this long after ClearError()
+    std::atomic<int> clear_reply_delay_ms{0};
+    std::atomic<int> clear_motion_ms{1000};       // how long the motion clear_starts_motion runs
+  };
+
+  explicit FakeNova2s(std::uint16_t dashboard_port = 0, std::uint16_t feedback_port = 0);
+  ~FakeNova2s();
+
+  std::uint16_t dashboard_port() const {return dashboard_port_;}
+  std::uint16_t feedback_port() const {return feedback_port_;}
+
+  void set_q_deg(const std::array<double, 6> & q);
+  std::array<double, 6> q_deg() const;
+  void set_mode(std::uint64_t mode);   // e.g. 4 (DISABLED); 0 = the fake decides (5 or 7)
+  void raise_alarm();                  // ErrorStatus 1, mode 9, the queue dropped
+  void move_by_itself(const std::array<double, 6> & target_deg, double t_s);  // a pendant jog
+  void set_enabled(bool enabled);      // the pendant's enable switch (mode 5 / 4)
+  void set_input(int terminal, bool on);
+  bool output(int terminal) const;
+
+  std::vector<std::string> sentences() const;
+  std::size_t count(const std::string & name) const;  // sentences starting with name + "("
+  bool running() const;
+  std::uint64_t robot_mode() const;  // what the next packet will say
+
+  Knobs knobs;
+
+private:
+  struct Segment
+  {
+    std::uint64_t id;
+    std::array<double, 6> target;
+    double t_s;
+  };
+
+  void accept_dashboard();
+  void serve_dashboard(int fd);
+  void accept_feedback();
+  void simulate();
+  std::string answer(const std::string & sentence, bool * reply);
+  std::uint64_t mode_now() const;  // with mutex_ held
+
+  std::uint16_t dashboard_port_ = 0;
+  std::uint16_t feedback_port_ = 0;
+  int dashboard_listen_ = -1;
+  int feedback_listen_ = -1;
+  std::atomic<bool> on_{true};
+  std::atomic<int> dashboard_client_{-1};
+
+  mutable std::mutex mutex_;
+  std::array<double, 6> q_{};
+  std::array<double, 6> qd_{};
+  std::array<double, 6> segment_start_{};
+  std::chrono::steady_clock::time_point segment_began_;
+  std::deque<Segment> queue_;
+  bool segment_active_ = false;
+  std::uint64_t next_id_ = 100;
+  std::uint64_t current_id_ = 0;
+  std::uint64_t forced_mode_ = 0;
+  bool alarm_ = false;
+  bool enabled_ = true;
+  std::chrono::steady_clock::time_point enabled_changes_at_{};
+  bool enabled_next_ = true;
+  std::chrono::steady_clock::time_point silent_from_ = std::chrono::steady_clock::time_point::max();
+  std::array<bool, 17> outputs_{};  // 1-based
+  std::array<bool, 17> inputs_{};
+  int servoj_answered_ = 0;
+  std::vector<std::string> sentences_;
+  std::vector<int> feedback_clients_;
+  struct Past
+  {
+    std::chrono::steady_clock::time_point at;
+    std::array<double, 6> q, qd;
+  };
+  std::deque<Past> past_;
+
+  std::vector<std::thread> threads_;
+};
+
+}  // namespace nova2s_driver
+
+#endif  // FAKE_NOVA2S_HPP_

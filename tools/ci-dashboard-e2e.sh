@@ -14,17 +14,20 @@ IMAGE="${IMAGE:-ros:${DISTRO}}"
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONTAINER="nova2s-e2e-${DISTRO}-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-$$}"
 
-cleanup() { docker container rm --force "${CONTAINER}" >/dev/null 2>&1 || true; }
+# Only the container this run started is removed, by its id (a name may be another's).
+ID=""
+cleanup() { if [[ -n "${ID}" ]]; then docker container rm --force "${ID}" >/dev/null 2>&1 || true; fi; }
 trap cleanup EXIT
 
-docker run --detach --init --name "${CONTAINER}" --ipc private --network bridge \
-  --volume "${REPO_DIR}:/src:ro" --entrypoint sleep "${IMAGE}" infinity >/dev/null
+ID="$(docker run --detach --init --name "${CONTAINER}" --ipc private --network bridge \
+  --volume "${REPO_DIR}:/src:ro" --entrypoint sleep "${IMAGE}" infinity)"
+CONTAINER="${ID}"
 
 echo "### build (${DISTRO})"
 docker exec --env DISTRO="${DISTRO}" --env SKIP_DEPS="${SKIP_DEPS:-}" "${CONTAINER}" bash -c '
 set -euo pipefail
 export PATH=/usr/bin:/bin:$PATH
-mkdir -p /tmp/ws/src && cp -r /src /tmp/ws/src/inou-nova2s-ros2 && cd /tmp/ws
+mkdir -p /tmp/ws/src && cp -r /src /tmp/ws/src/nova2s-ros2 && cd /tmp/ws
 set +u
 source /opt/ros/${DISTRO}/setup.bash
 set -u
@@ -38,4 +41,4 @@ colcon build --event-handlers console_direct- --cmake-args -DBUILD_TESTING=ON
 
 echo "### dashboard end to end (${DISTRO}), network disconnected"
 docker network disconnect bridge "${CONTAINER}"
-docker exec "${CONTAINER}" bash -c 'export PATH=/usr/bin:/bin:$PATH; /tmp/ws/src/inou-nova2s-ros2/tools/check-dashboard-services.sh /tmp/ws'
+docker exec "${CONTAINER}" bash -c 'export PATH=/usr/bin:/bin:$PATH; /tmp/ws/src/nova2s-ros2/tools/check-dashboard-services.sh /tmp/ws'

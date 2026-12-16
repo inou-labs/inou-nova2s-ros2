@@ -6,7 +6,7 @@
 #   (in a built workspace)  tools/check-dashboard-services.sh <workspace>
 set -euo pipefail
 
-WS="${1:?usage: $0 <colcon workspace with inou_nova2s_driver built with BUILD_TESTING=ON>}"
+WS="${1:?usage: $0 <colcon workspace with nova2s_driver built with BUILD_TESTING=ON>}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Every address it uses is 127.0.0.1 (dashboard_check_description.py), where no arm can be.
@@ -47,7 +47,7 @@ PIDS=""
 # Ports the kernel picks (0), so none is one already taken by something else. The fake says
 # which it bound; nothing is started until it has, and the ports used are those it said. A
 # port it bound is its own (no SO_REUSEPORT), so every connection to it reaches the fake.
-"${WS}/build/inou_nova2s_driver/fake_nova2s_server" 0 0 > "${WORK}/fake.log" 2>&1 &
+"${WS}/build/nova2s_driver/fake_nova2s_server" 0 0 > "${WORK}/fake.log" 2>&1 &
 FAKE=$!
 PIDS="$PIDS ${FAKE}"
 DP=""
@@ -77,7 +77,7 @@ controller_manager:
     hardware_components_initial_state:
       inactive: [nova2s]
     nova2s_dashboard_controller:
-      type: inou_nova2s_controllers/DashboardController
+      type: nova2s_controllers/DashboardController
 nova2s_dashboard_controller:
   ros__parameters:
     dashboard: nova2s_dashboard

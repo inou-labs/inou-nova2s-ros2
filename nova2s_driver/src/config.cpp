@@ -1,0 +1,213 @@
+#include "nova2s_driver/config.hpp"
+
+#include <cmath>
+#include <map>
+#include <set>
+
+#include "nova2s_driver/dashboard.hpp"
+#include "nova2s_driver/nova2s_dashboard.hpp"
+
+namespace nova2s_driver
+{
+
+namespace
+{
+using Params = std::unordered_map<std::string, std::string>;
+
+struct Reader
+{
+  const Params & params;
+  std::string where;
+  std::string problem;
+
+  std::optional<std::string> text(const std::string & key)
+  {
+    auto it = params.find(key);
+    if (it == params.end() || it->second.empty()) {
+      fail(key + " is required and has no default");
+      return std::nullopt;
+    }
+    if (it->second.rfind("FILL_IN", 0) == 0) {
+      fail(key + " still says " + it->second);
+      return std::nullopt;
+    }
+    return it->second;
+  }
+
+  std::optional<double> number(const std::string & key, double low, double high)
+  {
+    auto t = text(key);
+    if (!t) {return std::nullopt;}
+    auto n = parse_number(*t);
+    if (!n) {
+      fail(key + " is not a number: \"" + *t + "\"");
+      return std::nullopt;
+    }
+    if (*n < low || *n > high) {
+      fail(key + " is " + *t + ", outside [" + trim_number(low) + ", " + trim_number(high) + "]");
+      return std::nullopt;
+    }
+    return n;
+  }
+
+  std::optional<int> integer(const std::string & key, int low, int high)
+  {
+    auto n = number(key, low, high);
+    if (!n) {return std::nullopt;}
+    if (std::floor(*n) != *n) {
+      fail(key + " must be a whole number");
+      return std::nullopt;
+    }
+    return static_cast<int>(*n);
+  }
+
+  std::optional<bool> boolean(const std::string & key)
+  {
+    auto t = text(key);
+    if (!t) {return std::nullopt;}
+    if (*t == "true" || *t == "True") {return true;}
+    if (*t == "false" || *t == "False") {return false;}
+    fail(key + " must be true or false, not \"" + *t + "\"");
+    return std::nullopt;
+  }
+
+  std::uint16_t port(const std::string & key, std::uint16_t vendor_default)
+  {
+    auto it = params.find(key);
+    if (it == params.end() || it->second.empty()) {return vendor_default;}
+    auto n = parse_number(it->second);
+    if (!n || *n < 1 || *n > 65535 || std::floor(*n) != *n) {
+      fail(key + " is not a port: \"" + it->second + "\"");
+      return vendor_default;
+    }
+    return static_cast<std::uint16_t>(*n);
+  }
+
+  void fail(const std::string & what)
+  {
+    if (problem.empty()) {problem = where + what;}
+  }
+
+  static std::string trim_number(double v)
+  {
+    std::string s = std::to_string(v);
+    s.erase(s.find_last_not_of('0') + 1);
+    if (!s.empty() && s.back() == '.') {s.pop_back();}
+    return s;
+  }
+};
+}  // namespace
+
+std::optional<DriverConfig> parse_config(
+  const hardware_interface::HardwareInfo & info, std::string * why)
+{
+  auto refuse = [why](const std::string & reason) -> std::optional<DriverConfig> {
+      if (why) {*why = reason;}
+      return std::nullopt;
+    };
+
+  if (info.joints.size() != 6) {
+    return refuse(
+      "a Nova 2s has six joints and the description declares " +
+      std::to_string(info.joints.size()));
+  }
+
+  DriverConfig c;
+  Reader hw{info.hardware_parameters, "<hardware> ", ""};
+  if (auto v = hw.text("robot_ip")) {c.robot_ip = *v;}
+  c.dashboard_port = hw.port("dashboard_port", 29999);
+  c.feedback_port = hw.port("feedback_port", 30004);
+  if (auto v = hw.boolean("read_only")) {c.read_only = *v;}
+  if (auto v = hw.integer("stale_after_ms", 9, 1000)) {c.stale_after_ms = *v;}
+  if (auto v = hw.integer("connect_timeout_ms", 100, 30000)) {c.connect_timeout_ms = *v;}
+
+  if (!c.read_only) {
+    // ServoJ's own ranges (interface document §3.91), and t >= 0.004 s.
+    if (auto v = hw.integer("servo_period_ms", 8, 1000)) {c.servo_period_ms = *v;}
+    if (auto v = hw.number("servo_aheadtime", 20.0, 100.0)) {c.servo_aheadtime = *v;}
+    if (auto v = hw.number("servo_gain", 200.0, 1000.0)) {c.servo_gain = *v;}
+    if (auto v = hw.integer("max_queued_servo", 1, 10)) {
+      c.max_queued_servo = static_cast<std::uint64_t>(*v);
+    }
+    if (auto v = hw.number("max_joint_velocity_deg_s", 0.1, 180.0)) {
+      c.max_joint_velocity_deg_s = *v;
+    }
+    if (auto v = hw.number("at_rest_below_deg_s", 0.001, 10.0)) {c.at_rest_below_deg_s = *v;}
+    if (auto v = hw.integer("reply_timeout_ms", 1, 1000)) {c.reply_timeout_ms = *v;}
+    if (auto v = hw.integer("stop_timeout_ms", 100, 10000)) {c.stop_timeout_ms = *v;}
+    if (auto v = hw.text("joint_map_checked_by")) {c.joint_map_checked_by = *v;}
+    if (auto v = hw.text("limits_checked_by")) {c.limits_checked_by = *v;}
+  }
+  if (!hw.problem.empty()) {return refuse(hw.problem);}
+
+  std::set<std::size_t> axes;
+  for (std::size_t i = 0; i < 6; ++i) {
+    const auto & joint = info.joints[i];
+    Reader j{joint.parameters, "<joint name=\"" + joint.name + "\"> ", ""};
+    auto axis = j.integer("controller_axis", 1, 6);
+    auto direction = j.integer("direction", -1, 1);
+    if (!j.problem.empty()) {return refuse(j.problem);}
+    if (*direction == 0) {return refuse(j.where + "direction must be 1 or -1");}
+    if (!axes.insert(static_cast<std::size_t>(*axis)).second) {
+      return refuse(j.where + "controller_axis " + std::to_string(*axis) + " is used twice");
+    }
+    c.joints[i] = JointMap{static_cast<std::size_t>(*axis - 1), static_cast<double>(*direction)};
+    if (!c.read_only) {
+      auto low = j.number("min_deg", -720.0, 720.0);
+      auto high = j.number("max_deg", -720.0, 720.0);
+      if (!j.problem.empty()) {return refuse(j.problem);}
+      if (!(*low < *high)) {return refuse(j.where + "min_deg must be below max_deg");}
+      c.joints[i].min_deg = *low;
+      c.joints[i].max_deg = *high;
+    }
+
+    if (c.read_only) {
+      // Read only offers nothing to command, and ros2_control insists that what the
+      // description declares is what the hardware exports.
+      if (!joint.command_interfaces.empty()) {
+        return refuse(
+          j.where + "declares a command interface, and read_only offers none (the xacro "
+          "leaves it out when hardware_file says read_only: true)");
+      }
+    } else if (joint.command_interfaces.size() != 1 ||
+      joint.command_interfaces[0].name != "position")
+    {
+      return refuse(j.where + "needs exactly one command interface, position");
+    }
+    std::set<std::string> states;
+    for (const auto & si : joint.state_interfaces) {states.insert(si.name);}
+    if (states != std::set<std::string>{"position", "velocity"}) {
+      return refuse(j.where + "must have exactly the position and velocity state interfaces");
+    }
+  }
+  return c;
+}
+
+std::optional<DashboardConfig> parse_dashboard_config(
+  const hardware_interface::HardwareInfo & info, std::string * why)
+{
+  auto refuse = [why](const std::string & reason) -> std::optional<DashboardConfig> {
+      if (why) {*why = reason;}
+      return std::nullopt;
+    };
+  if (!info.joints.empty() || !info.sensors.empty()) {
+    return refuse("the dashboard has no joints or sensors; the arm is a component of its own");
+  }
+  DashboardConfig c;
+  Reader hw{info.hardware_parameters, "<hardware> ", ""};
+  if (auto v = hw.text("robot_ip")) {c.robot_ip = *v;}
+  c.dashboard_port = hw.port("dashboard_port", 29999);
+  c.feedback_port = hw.port("feedback_port", 30004);
+  if (auto v = hw.integer("connect_timeout_ms", 100, 30000)) {c.connect_timeout_ms = *v;}
+  if (auto v = hw.integer("reply_timeout_ms", 1, 1000)) {c.reply_timeout_ms = *v;}
+  if (auto v = hw.integer("power_timeout_ms", 100, 10000)) {c.power_timeout_ms = *v;}
+  if (auto v = hw.integer("stale_after_ms", 9, 1000)) {c.stale_after_ms = *v;}
+  if (auto v = hw.number("at_rest_below_deg_s", 0.001, 10.0)) {c.at_rest_below_deg_s = *v;}
+  // How many terminals the control box has is not published for the model, only per box.
+  if (auto v = hw.integer("outputs", 0, 64)) {c.outputs = *v;}
+  if (auto v = hw.integer("inputs", 0, 64)) {c.inputs = *v;}
+  if (!hw.problem.empty()) {return refuse(hw.problem);}
+  return c;
+}
+
+}  // namespace nova2s_driver
