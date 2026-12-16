@@ -8,6 +8,7 @@ float64 feedback_age_s
 uint64 robot_mode
 bool enabled
 bool running
+# ErrorStatus non-zero, or RobotMode ERROR (9): as the driver refuses power requests.
 bool alarm
 uint8 collision_state
 # SafetyState (offset 1420) as it came, and its active-low bits read. When all eight bits are

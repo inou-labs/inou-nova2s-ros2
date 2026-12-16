@@ -320,7 +320,9 @@ controller_interface::return_type DashboardController::update(
       m.robot_mode = m.fresh ? static_cast<std::uint64_t>(mode) : 0;
       m.enabled = m.fresh && state(kEnableStatus) != 0.0;
       m.running = m.fresh && state(kRunningStatus) != 0.0;
-      m.alarm = m.fresh && state(kErrorStatus) != 0.0;
+      // As the driver judges an alarm (in_alarm): ErrorStatus, or RobotMode ERROR (9)
+      // (Codex, on #2 to #4 together, round 11).
+      m.alarm = m.fresh && (state(kErrorStatus) != 0.0 || m.robot_mode == 9);
       m.collision_state = m.fresh ? static_cast<std::uint8_t>(state(kCollisionState)) : 0;
       const auto raw = m.fresh ? static_cast<std::uint8_t>(state(kSafetyState)) : 0;
       m.safety_state_raw = raw;

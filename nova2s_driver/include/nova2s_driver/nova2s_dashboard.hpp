@@ -148,6 +148,7 @@ private:
   Outcome io(const Request & request, RequestKind kind);
   bool at_rest(const Feedback & f) const;
   std::optional<FeedbackSample> fresh_sample() const;
+  bool still_fresh(const FeedbackSample & sample) const;
   void end_worker();
 
   rclcpp::Logger logger_ = rclcpp::get_logger("Nova2sDashboard");

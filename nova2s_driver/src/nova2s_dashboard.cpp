@@ -323,6 +323,13 @@ std::optional<FeedbackSample> Nova2sDashboard::fresh_sample() const
   return feedback_.wait_newer(Clock::now(), config_.stale_after_ms);
 }
 
+bool Nova2sDashboard::still_fresh(const FeedbackSample & sample) const
+{
+  // Looked at again just before the sentence goes out: a pause between judging and sending
+  // must not let an old reading stand for now (Codex, on #2 to #4 together, round 11).
+  return Clock::now() - sample.received_at <= std::chrono::milliseconds(config_.stale_after_ms);
+}
+
 Nova2sDashboard::Outcome Nova2sDashboard::run(const Request & request)
 {
   if (request.kind == 0) {return {RequestResult::kInvalid, kNan, 0};}
@@ -368,6 +375,7 @@ Nova2sDashboard::Outcome Nova2sDashboard::power(
   }
   if (!at_rest(f)) {return {RequestResult::kMoving, kNan, 0};}
 
+  if (!still_fresh(*s)) {return {RequestResult::kNoFeedback, kNan, 0};}
   const std::string sentence = enable ? "EnableRobot()" : "DisableRobot()";
   RCLCPP_WARN(logger_, "Sending %s, as asked", sentence.c_str());
   auto r = link_->link.call(sentence, config_.power_timeout_ms);
@@ -475,6 +483,7 @@ Nova2sDashboard::Outcome Nova2sDashboard::clear_error(std::unique_lock<std::mute
   }
   if (!at_rest(s->feedback)) {return {RequestResult::kMoving, kNan, 0};}
 
+  if (!still_fresh(*s)) {return {RequestResult::kNoFeedback, kNan, 0};}
   RCLCPP_WARN(logger_, "Sending ClearError(), as asked. It does not enable the arm.");
   // Every packet from before the sentence goes out is watched, those that come while its reply
   // is awaited too: a queue the alarm held may run as soon as it is cleared, even a motion that
@@ -560,6 +569,7 @@ Nova2sDashboard::Outcome Nova2sDashboard::io(const Request & request, RequestKin
   auto s = fresh_sample();
   if (!s) {return {RequestResult::kNoFeedback, kNan, 0};}
   if (!at_rest(s->feedback)) {return {RequestResult::kMoving, kNan, 0};}
+  if (!still_fresh(*s)) {return {RequestResult::kNoFeedback, kNan, 0};}
   const int level = static_cast<int>(request.value);
   const std::string sentence =
     "DOInstant(" + std::to_string(t) + "," + std::to_string(level) + ")";
