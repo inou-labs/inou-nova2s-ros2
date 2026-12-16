@@ -10,9 +10,11 @@ namespace inou_nova2s_driver
 FeedbackReader::~FeedbackReader() {stop();}
 
 bool FeedbackReader::start(
-  const std::string & host, std::uint16_t port, int connect_timeout_ms, std::string * why)
+  const std::string & host, std::uint16_t port, int connect_timeout_ms, std::string * why,
+  int held_up_after_ms)
 {
   stop();
+  held_up_after_ = std::chrono::milliseconds(held_up_after_ms);
   {
     // Nothing from a previous connection may answer for this one: a packet kept from before
     // would pass the RobotType check for whatever is on the end now (Codex, on #3).
@@ -68,8 +70,8 @@ void FeedbackReader::run()
   // was held up (scheduling, a busy machine): what it then reads is a backlog, and even its
   // newest packet may be old, e.g. the arm at rest before a motion after which the stream
   // stopped. Such a batch is history only, never latest(); the next read on time is (Codex,
-  // on #2 and #3 together, round 2).
-  constexpr std::chrono::milliseconds kHeldUpAfter{100};
+  // on #2 and #3 together, rounds 2 and 3). The bound is stale_after_ms, the freshness the
+  // callers ask for.
   auto last_returned = std::chrono::steady_clock::now();
   while (running_) {
     {
@@ -81,7 +83,7 @@ void FeedbackReader::run()
     // Short, so stop() is never kept waiting; staleness is judged by the reader of latest().
     auto io = socket_.receive(chunk, sizeof(chunk), &n, 20);
     const auto returned = std::chrono::steady_clock::now();
-    const bool held_up = returned - last_returned > kHeldUpAfter;
+    const bool held_up = returned - last_returned > held_up_after_;
     last_returned = returned;
     if (io == TcpSocket::Io::kTimedOut) {continue;}
     if (io != TcpSocket::Io::kOk) {

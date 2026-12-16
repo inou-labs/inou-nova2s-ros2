@@ -126,7 +126,8 @@ CallbackReturn Nova2sDashboard::on_configure(const rclcpp_lifecycle::State &)
 {
   std::string why;
   if (!feedback_.start(
-      config_.robot_ip, config_.feedback_port, config_.connect_timeout_ms, &why))
+      config_.robot_ip, config_.feedback_port, config_.connect_timeout_ms, &why,
+      config_.stale_after_ms))
   {
     RCLCPP_ERROR(logger_, "Feedback port %u: %s", config_.feedback_port, why.c_str());
     return CallbackReturn::FAILURE;
@@ -444,7 +445,11 @@ Nova2sDashboard::Watch Nova2sDashboard::watch_at_rest(
     if (seen.longest_gap_ms > config_.stale_after_ms) {return Watch::kNotSeen;}
     if (past) {
       // Never from no packet, nor from packets that all came before the reply.
-      return seen.packets > 0 && seen.last_at >= answered_at ? Watch::kStillAtRest : Watch::kNotSeen;
+      // Nor from a packet counted after the deadline: the window was ended late (this thread
+      // was held up) and what came after it is no part of the answer (Codex, on #2 and #3
+      // together, round 3).
+      return seen.packets > 0 && seen.last_at >= answered_at && seen.last_at <= deadline ?
+             Watch::kStillAtRest : Watch::kNotSeen;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
