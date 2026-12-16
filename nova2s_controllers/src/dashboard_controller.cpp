@@ -108,6 +108,18 @@ InterfaceConfiguration DashboardController::state_interface_configuration() cons
 CallbackReturn DashboardController::on_configure(const rclcpp_lifecycle::State &)
 {
   auto node = get_node();
+  // Its services are closed to all but the supervisor by SROS2 rules on *_controller names
+  // (README): under any other name they would be open (Codex, on #2 to #4 together, round 9).
+  const std::string name = node->get_name();
+  const std::string suffix = "_controller";
+  if (name.size() <= suffix.size() ||
+    name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0)
+  {
+    RCLCPP_ERROR(
+      node->get_logger(), "Refusing the name '%s': it must end in '_controller', the names "
+      "SROS2 closes to all but the supervisor", name.c_str());
+    return CallbackReturn::ERROR;
+  }
   dashboard_ = node->get_parameter("dashboard").as_string();
   const double timeout_s = node->get_parameter("answer_timeout_s").as_double();
   const double rate_hz = node->get_parameter("safety_state_rate_hz").as_double();

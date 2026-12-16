@@ -137,7 +137,9 @@ void FeedbackReader::run()
             newest_at = arrived;
           }
           // Content, count, time and gap together, and only packets read within the window.
-          if (marking_ && arrived <= window_end_) {
+          // Read before the mark (and handled after it, this thread having paused) is no part
+          // of the watch (Codex, on #2 to #4 together, round 9).
+          if (marking_ && arrived >= window_start_ && arrived <= window_end_) {
             bool moving = decoded->running_status != 0;
             for (double v : decoded->qd_actual_deg_s) {
               if (!(std::fabs(v) < mark_threshold_deg_s_)) {moving = true;}
@@ -195,6 +197,7 @@ void FeedbackReader::mark(double at_rest_below_deg_s)
 {
   std::lock_guard<std::mutex> lock(mutex_);
   marking_ = true;
+  window_start_ = std::chrono::steady_clock::now();
   mark_threshold_deg_s_ = at_rest_below_deg_s;
   last_arrival_ = std::chrono::steady_clock::now();
   window_end_ = std::chrono::steady_clock::time_point::max();

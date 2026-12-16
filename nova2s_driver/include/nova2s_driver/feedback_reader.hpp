@@ -79,6 +79,7 @@ private:
   bool marking_ = false;
   double mark_threshold_deg_s_ = 0.0;
   std::chrono::steady_clock::time_point last_arrival_{};
+  std::chrono::steady_clock::time_point window_start_{};  // the mark: packets read before it do not count
   std::chrono::steady_clock::time_point window_end_ = std::chrono::steady_clock::time_point::max();
   SinceMark since_mark_;
   std::string problem_;

@@ -11,7 +11,7 @@
 
 ## 名前
 
-コントローラの名前は `*_controller` で終える（例：`nova2s_dashboard_controller`）。
+コントローラの名前は `*_controller` で終える（例：`nova2s_dashboard_controller`）。ほかの名前は configure で断る。
 `inou-robot-studio-ros2` の SROS2 の既定の enclave は `rq/*_controller/*Request` を拒むので、名前がそうなっていれば
 このサービスを呼べるのは監督ノードだけになる。同じ controller manager に別のコントローラを読み込んで GPIO に書く
 経路は、まだ塞いでいない（設計書 §4 (g) の残存リスク。段階2で塞ぐ）。
