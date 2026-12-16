@@ -251,18 +251,8 @@ TEST_F(DashboardTest, TakenButNotSeenIsNotDone)
   auto a = ask(RequestKind::kEnable);
   EXPECT_EQ(a.result, RequestResult::kNotReached);
   EXPECT_EQ(a.value, 4.0);
-  // It may still happen: nothing more until configured again, the arm's activation neither
-  // (Codex, on #2, round 3).
-  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kPortUnusable);
-  arm = make_arm();
-  for (int i = 0; i < 300 && fake.robot_mode() != 5; ++i) {  // the enable comes through
-    std::this_thread::sleep_for(10ms);
-  }
-  ASSERT_EQ(fake.robot_mode(), 5u);
-  std::this_thread::sleep_for(50ms);  // and is in a packet
-  EXPECT_EQ(arm->on_configure(state), CallbackReturn::SUCCESS);  // a person configures again
-  EXPECT_EQ(arm->on_activate(state), CallbackReturn::SUCCESS);
-  ASSERT_EQ(arm->on_deactivate(state), CallbackReturn::SUCCESS);
+  // A failure, and nothing more (2026-12-16, user decision): the port stays usable.
+  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kDone);
 }
 
 TEST_F(DashboardTest, NoAnswerLeavesThePortOutOfStepAndNothingIsResent)
@@ -365,14 +355,14 @@ TEST_F(DashboardTest, StopsWhenTheClearIsNotAnsweredAndTheStreamFallsSilent)
   EXPECT_EQ(fake.count("Stop"), 1u);
 }
 
-TEST_F(DashboardTest, AnAlarmThatStaysLeavesThePortOutOfStep)
+TEST_F(DashboardTest, AnAlarmThatStaysIsAFailureAndNothingMore)
 {
-  // It may clear later, after the watch (Codex, on #2, round 4).
+  // 2026-12-16, user decision: no lockout for this yet.
   fake.raise_alarm();
   fake.knobs.clear_leaves_alarm = true;
   ASSERT_TRUE(bring_up());
   EXPECT_EQ(ask(RequestKind::kClearError).result, RequestResult::kStillInAlarm);
-  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kPortUnusable);
+  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kDone);
 }
 
 TEST_F(DashboardTest, AClearNotAnsweredIsNotDone)

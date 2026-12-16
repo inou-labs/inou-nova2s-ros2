@@ -363,7 +363,6 @@ Nova2sDashboard::Outcome Nova2sDashboard::power(
   if (!s) {return {RequestResult::kNoFeedback, kNan, 0};}
   const Feedback & f = s->feedback;
   if (in_alarm(f) || f.collision_state != 0) {return {RequestResult::kAlarm, kNan, 0};}
-  // Below: once the sentence is taken, an outcome other than done is unconfirmed().
   if (f.robot_mode != (enable ? kDisabled : kEnabled)) {
     return {RequestResult::kWrongState, static_cast<double>(f.robot_mode), 0};
   }
@@ -394,7 +393,7 @@ Nova2sDashboard::Outcome Nova2sDashboard::power(
     auto p = feedback_.wait_newer(last, std::max(1, std::min(left_ms, config_.stale_after_ms)));
     if (!p) {
       if (left_ms < config_.stale_after_ms) {break;}  // the window ended, not the stream
-      return unconfirmed({RequestResult::kNoFeedback, seen, 0});
+      return {RequestResult::kNoFeedback, seen, 0};
     }
     // Only what was seen within power_timeout_ms (Codex, on #2, round 4).
     if (p->received_at > deadline) {break;}
@@ -402,7 +401,9 @@ Nova2sDashboard::Outcome Nova2sDashboard::power(
     seen = static_cast<double>(p->feedback.robot_mode);
     if (p->feedback.robot_mode == wanted) {return {RequestResult::kDone, seen, 0};}
   }
-  return unconfirmed({RequestResult::kNotReached, seen, 0});
+  // Said as a failure and nothing more (2026-12-16, user decision: minimal first; a lockout
+  // until a person confirms is for later, design doc 4 (g)).
+  return {RequestResult::kNotReached, seen, 0};
 }
 
 Nova2sDashboard::Outcome Nova2sDashboard::unconfirmed(Outcome outcome)
@@ -507,8 +508,8 @@ Nova2sDashboard::Outcome Nova2sDashboard::clear_error(std::unique_lock<std::mute
   if (r.reply.error_id != 0) {
     return {RequestResult::kControllerRefused, mode, r.reply.error_id};
   }
-  // Taken and the alarm still there: it may yet clear, after the watch (Codex, on #2, round 4).
-  if (in_alarm(*seen)) {return unconfirmed({RequestResult::kStillInAlarm, mode, 0});}
+  // Taken and the alarm still there: said as a failure (2026-12-16, user decision, as above).
+  if (in_alarm(*seen)) {return {RequestResult::kStillInAlarm, mode, 0};}
   return {RequestResult::kDone, mode, 0};
 }
 
