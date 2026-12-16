@@ -170,6 +170,10 @@ void FeedbackReader::run()
       auto drained = socket_.receive(chunk, sizeof(chunk), &more, 0);
       const auto drained_at = std::chrono::steady_clock::now();
       if (drained != TcpSocket::Io::kOk) {break;}
+      // Held up between two reads of the drain too: the rest of the batch is history (Codex,
+      // on #2 and #3 together, round 8).
+      held_up = held_up || drained_at - last_returned > held_up_after_;
+      last_returned = drained_at;
       just_read = more;
       buffer.insert(buffer.end(), chunk, chunk + more);
       consume(drained_at);
