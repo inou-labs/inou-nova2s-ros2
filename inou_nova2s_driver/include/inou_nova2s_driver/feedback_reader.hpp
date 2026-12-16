@@ -31,8 +31,10 @@ class FeedbackReader
 public:
   ~FeedbackReader();
 
+  // A read that returns more than held_up_after_ms after the one before means this thread was
+  // held up; what it then reads is history only, never latest(). Give it stale_after_ms.
   bool start(const std::string & host, std::uint16_t port, int connect_timeout_ms,
-    std::string * why);
+    std::string * why, int held_up_after_ms = 100);
   void stop();
 
   // The newest packet, or nullopt if none has come yet.
@@ -68,6 +70,7 @@ private:
 
   TcpSocket socket_;
   std::thread thread_;
+  std::chrono::milliseconds held_up_after_{100};
   std::atomic<bool> running_{false};
   std::atomic<bool> connected_{false};
   std::atomic<std::uint64_t> packets_{0};
