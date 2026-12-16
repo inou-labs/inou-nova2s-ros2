@@ -1,5 +1,6 @@
 #include "inou_nova2s_driver/shared_link.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <map>
 #include <string>
@@ -46,9 +47,14 @@ bool open_shared_link(
   // connection, nothing sent on it) is waited out within timeout_ms; nothing else is retried.
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
   DashboardLink::Result r;
+  // Each step gets what is left of the one timeout_ms (Codex, on #2, round 7).
+  auto left_ms = [&deadline] {
+      return std::max(1, static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+               deadline - std::chrono::steady_clock::now()).count()));
+    };
   while (true) {
-    if (!shared.link.connect(host, port, timeout_ms, why)) {return false;}
-    r = shared.link.call("RobotMode()", timeout_ms);
+    if (!shared.link.connect(host, port, left_ms(), why)) {return false;}
+    r = shared.link.call("RobotMode()", left_ms());
     const bool occupied = r.outcome != DashboardLink::Outcome::kAnswered &&
       r.said.find("occupied") != std::string::npos;
     if (!occupied || std::chrono::steady_clock::now() + kOccupiedRetry >= deadline) {break;}

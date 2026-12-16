@@ -434,26 +434,22 @@ Nova2sDashboard::Watch Nova2sDashboard::watch_at_rest(
         "was accepted" : "was NOT accepted");
       return Watch::kMovedAndStopSent;
     };
-  std::optional<FeedbackReader::SinceMark> in_window;  // the last look taken before the deadline
+  // Only packets read within the window count, by when they were read (feedback_reader.hpp):
+  // a look after the deadline sees the whole window and nothing past it (Codex, on #2,
+  // rounds 6 to 8).
+  feedback_.end_window_at(deadline);
   while (true) {
     const bool past = Clock::now() >= deadline;
+    // Past it, let a batch read before the deadline finish being counted first.
+    if (past) {std::this_thread::sleep_for(std::chrono::milliseconds(10));}
     auto seen = feedback_.since_mark();
-    if (seen.moved) {  // motion counts whenever it is seen
-      *last_seen = seen.last;
-      return stop_it();
-    }
+    *last_seen = seen.last;
+    if (seen.moved) {return stop_it();}
     if (seen.longest_gap_ms > config_.stale_after_ms) {return Watch::kNotSeen;}
     if (past) {
-      // Said from a look taken within the window only, never from a packet that came after
-      // it (Codex, on #2, round 6), and never from no packet, nor from packets that all came
-      // before the reply (rounds 3 and 5).
-      if (!in_window) {return Watch::kNotSeen;}
-      *last_seen = in_window->last;
-      return in_window->packets > 0 && in_window->last_at >= answered_at &&
-             in_window->last_at <= deadline ? Watch::kStillAtRest : Watch::kNotSeen;
+      // Never from no packet, nor from packets that all came before the reply.
+      return seen.packets > 0 && seen.last_at >= answered_at ? Watch::kStillAtRest : Watch::kNotSeen;
     }
-    *last_seen = seen.last;
-    in_window = seen;
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
 }
