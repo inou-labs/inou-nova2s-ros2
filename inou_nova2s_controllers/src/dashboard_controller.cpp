@@ -268,7 +268,10 @@ controller_interface::return_type DashboardController::update(
     }
   }
 
-  if (!published_once_ || (time - last_published_).seconds() >= publish_period_s_) {
+  // A clock that went back (a simulation reset) publishes at once rather than waiting for it.
+  if (!published_once_ || time < last_published_ ||
+    (time - last_published_).seconds() >= publish_period_s_)
+  {
     if (safety_ && safety_->trylock()) {
       auto & m = safety_->msg_;
       const double age_ms = state(kFeedbackAgeMs);
