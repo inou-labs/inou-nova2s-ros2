@@ -64,6 +64,13 @@ void FeedbackReader::run()
   std::vector<std::uint8_t> buffer;
   buffer.reserve(4 * kFeedbackBytes);
   std::uint8_t chunk[4096];
+  // When the last read returned. A read that returns much later than that means this thread
+  // was held up (scheduling, a busy machine): what it then reads is a backlog, and even its
+  // newest packet may be old, e.g. the arm at rest before a motion after which the stream
+  // stopped. Such a batch is history only, never latest(); the next read on time is (Codex,
+  // on #2 and #3 together, round 2).
+  constexpr std::chrono::milliseconds kHeldUpAfter{100};
+  auto last_returned = std::chrono::steady_clock::now();
   while (running_) {
     {
       // All read so far is counted: whatever comes next is read from now on.
@@ -73,6 +80,9 @@ void FeedbackReader::run()
     std::size_t n = 0;
     // Short, so stop() is never kept waiting; staleness is judged by the reader of latest().
     auto io = socket_.receive(chunk, sizeof(chunk), &n, 20);
+    const auto returned = std::chrono::steady_clock::now();
+    const bool held_up = returned - last_returned > kHeldUpAfter;
+    last_returned = returned;
     if (io == TcpSocket::Io::kTimedOut) {continue;}
     if (io != TcpSocket::Io::kOk) {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -136,7 +146,8 @@ void FeedbackReader::run()
       buffer.insert(buffer.end(), chunk, chunk + more);
       consume(std::chrono::steady_clock::now());
     }
-    if (newest) {
+    last_returned = std::chrono::steady_clock::now();
+    if (newest && !held_up) {
       std::lock_guard<std::mutex> lock(mutex_);
       const auto now = std::chrono::steady_clock::now();
       latest_ = FeedbackSample{*newest, now};

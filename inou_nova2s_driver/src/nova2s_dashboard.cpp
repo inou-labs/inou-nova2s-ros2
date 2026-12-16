@@ -58,7 +58,7 @@ std::string result_name(RequestResult r)
     case RequestResult::kNoAnswer: return "no answer: it may or may not have run";
     case RequestResult::kNotReached: return "taken, but the mode was not seen";
     case RequestResult::kStillInAlarm: return "still in an alarm";
-    case RequestResult::kMovedAfterClear: return "the arm moved after ClearError()";
+    case RequestResult::kMovedAfterClear: return "the arm moved after ClearError(); Stop() was tried, whether it was sent and the arm stopped is unknown";
     case RequestResult::kReadbackDiffers: return "the output read back differs";
     case RequestResult::kCancelled: return "cancelled by a deactivation before it started";
   }
@@ -419,7 +419,7 @@ Nova2sDashboard::Watch Nova2sDashboard::watch_at_rest(
         logger_, "The arm moved after ClearError(); Stop() %s. Look at the arm.",
         stop.outcome == DashboardLink::Outcome::kAnswered && stop.reply.error_id == 0 ?
         "was accepted" : "was NOT accepted");
-      return Watch::kMovedAndStopSent;
+      return Watch::kMovedAndStopTried;
     };
   // Only packets read within the window count, by when they were read (feedback_reader.hpp):
   // a look after the deadline sees the whole window and nothing past it (Codex, on #2,
@@ -478,7 +478,7 @@ Nova2sDashboard::Outcome Nova2sDashboard::clear_error(std::unique_lock<std::mute
       answered_at - sent_at).count()) + config_.power_timeout_ms;
   const auto watched = watch_at_rest(sent_at, window_ms, answered_at, &seen);
   const double mode = seen ? static_cast<double>(seen->robot_mode) : kNan;
-  if (watched == Watch::kMovedAndStopSent) {
+  if (watched == Watch::kMovedAndStopTried) {
     return {RequestResult::kMovedAfterClear, mode, 0};
   }
   if (watched == Watch::kNotSeen || !seen) {
