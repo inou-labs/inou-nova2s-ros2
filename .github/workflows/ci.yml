@@ -1,6 +1,6 @@
 # 既定のチェック。ハードウェアも認証情報も要らない。
 #
-# - build-and-test：ros:humble と ros:jazzy のコンテナで（粉砕が両方を使う） inou_nova2s_driver をビルドし、colcon test を走らせる。
+# - build-and-test：ros:humble と ros:jazzy のコンテナで（粉砕が両方を使う） nova2s_driver をビルドし、colcon test を走らせる。
 #   test_nova2s_system などは 127.0.0.1 の偽のコントローラ（test/fake_nova2s.cpp）だけを相手にする。
 #   偽物で通ることは、実機の確認にはならない。
 # - dashboard-e2e：tools/ci-dashboard-e2e.sh。ビルドしたコンテナのネットワークを外し、tools/check-dashboard-services.sh で
@@ -35,7 +35,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          path: src/inou-nova2s-ros2
+          path: src/nova2s-ros2
       - name: rosdep
         shell: bash
         run: |

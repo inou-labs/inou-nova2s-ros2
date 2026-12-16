@@ -1,0 +1,447 @@
+// Nova2sSystem against the fake controller: the whole lifecycle, with faults injected.
+#include <gtest/gtest.h>
+
+#include <chrono>
+#include <cmath>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <thread>
+
+#include "description.hpp"
+#include "fake_nova2s.hpp"
+#include "nova2s_driver/nova2s_system.hpp"
+#include "nova2s_driver/tcp_socket.hpp"
+
+using namespace nova2s_driver;
+using hardware_interface::CallbackReturn;
+using hardware_interface::return_type;
+using namespace std::chrono_literals;
+
+namespace
+{
+constexpr double kPi = 3.14159265358979323846;
+double rad(double deg) {return deg * kPi / 180.0;}
+
+class Nova2sSystemTest : public ::testing::Test
+{
+protected:
+  void TearDown() override
+  {
+    hw.reset();
+    // On every path: none of a person's acts.
+    for (const char * never :
+      {"EnableRobot", "DisableRobot", "ClearError", "RequestControl", "PowerOn"})
+    {
+      EXPECT_EQ(fake.count(never), 0u) << never;
+    }
+  }
+
+  CallbackReturn init(const ParamMap & params, const int (&axes)[6] = {1, 2, 3, 4, 5, 6},
+    const int (&directions)[6] = {1, 1, 1, 1, 1, 1})
+  {
+    hw = std::make_unique<Nova2sSystem>();
+    const bool read_only = params.count("read_only") && params.at("read_only") == "true";
+    auto r = hw->on_init(description(params, axes, directions, true, !read_only));
+    if (r != CallbackReturn::SUCCESS) {return r;}
+    states = hw->export_state_interfaces();
+    commands = hw->export_command_interfaces();
+    return r;
+  }
+
+  CallbackReturn init_commanding() {return init(commanding_params(dp(), fp()));}
+  int dp() {return fake.dashboard_port();}
+  int fp() {return fake.feedback_port();}
+
+  bool activate()
+  {
+    return hw->on_configure(state) == CallbackReturn::SUCCESS &&
+           hw->on_activate(state) == CallbackReturn::SUCCESS;
+  }
+
+  double state_of(const std::string & name)
+  {
+    for (auto & s : states) {
+      if (s.get_name() == name) {return s.get_value();}
+    }
+    return NAN;
+  }
+
+  // Runs the controller manager's loop at 125 Hz for `how_long`, commanding `command(t)`
+  // degrees on joint1 (others at their start), t in seconds since the FIRST run of the test.
+  // Returns the first ERROR, or OK.
+  return_type run(std::chrono::milliseconds how_long, std::function<double(double)> command)
+  {
+    const auto began = std::chrono::steady_clock::now();
+    if (!first_run_) {first_run_ = began;}
+    auto next = began;
+    rclcpp::Time time(0, 0, RCL_STEADY_TIME);
+    rclcpp::Duration period(0, 8000000);
+    while (std::chrono::steady_clock::now() - began < how_long) {
+      if (hw->read(time, period) != return_type::OK) {return return_type::ERROR;}
+      double t =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - *first_run_).count();
+      if (command) {commands[0].set_value(rad(command(t)));}
+      if (hw->write(time, period) != return_type::OK) {return return_type::ERROR;}
+      next += 8ms;
+      std::this_thread::sleep_until(next);
+    }
+    return return_type::OK;
+  }
+
+  FakeNova2s fake;
+  std::unique_ptr<Nova2sSystem> hw;
+  std::vector<hardware_interface::StateInterface> states;
+  std::vector<hardware_interface::CommandInterface> commands;
+  rclcpp_lifecycle::State state;
+  std::optional<std::chrono::steady_clock::time_point> first_run_;
+};
+
+// A 20 deg/s ramp of joint1 from 0 to 5 degrees, then held.
+double ramp(double t) {return std::min(5.0, 20.0 * t);}
+}  // namespace
+
+TEST_F(Nova2sSystemTest, RefusesToConfigureAnotherModel)
+{
+  fake.knobs.robot_type = 101;  // Nova2
+  ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
+  EXPECT_EQ(hw->on_configure(state), CallbackReturn::FAILURE);
+  EXPECT_EQ(fake.sentences().size(), 0u);
+}
+
+TEST_F(Nova2sSystemTest, ReconfiguringJudgesTheControllerNowOnTheEndNotTheOneBefore)
+{
+  ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
+  ASSERT_EQ(hw->on_configure(state), CallbackReturn::SUCCESS);
+  ASSERT_EQ(hw->on_cleanup(state), CallbackReturn::SUCCESS);
+  fake.knobs.robot_type = 101;
+  std::this_thread::sleep_for(50ms);
+  EXPECT_EQ(hw->on_configure(state), CallbackReturn::FAILURE);
+}
+
+TEST_F(Nova2sSystemTest, RefusesToConfigureWhenTheCommandPortIsTaken)
+{
+  TcpSocket other;
+  std::string why;
+  ASSERT_TRUE(other.connect("127.0.0.1", fake.dashboard_port(), 1000, &why));
+  std::this_thread::sleep_for(50ms);
+  ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
+  EXPECT_EQ(hw->on_configure(state), CallbackReturn::FAILURE);
+}
+
+TEST_F(Nova2sSystemTest, RefusesToConfigureOutsideTcpControlMode)
+{
+  fake.knobs.not_tcp_mode = true;
+  ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
+  EXPECT_EQ(hw->on_configure(state), CallbackReturn::FAILURE);
+}
+
+TEST_F(Nova2sSystemTest, RefusesToActivateADisabledArmAndSendsNothingToChangeIt)
+{
+  fake.set_mode(4);
+  ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
+  ASSERT_EQ(hw->on_configure(state), CallbackReturn::SUCCESS);
+  EXPECT_EQ(hw->on_activate(state), CallbackReturn::FAILURE);
+  EXPECT_EQ(fake.sentences(), std::vector<std::string>{"RobotMode()"});
+}
+
+TEST_F(Nova2sSystemTest, ReportsTheControllersAnglesThroughTheJointMap)
+{
+  fake.set_q_deg({10, 20, 30, 40, 50, 60});
+  ASSERT_EQ(
+    init(commanding_params(dp(), fp()), {2, 1, 3, 4, 5, 6}, {-1, 1, 1, 1, 1, 1}),
+    CallbackReturn::SUCCESS);
+  ASSERT_TRUE(activate());
+  ASSERT_EQ(run(50ms, nullptr), return_type::OK);
+  EXPECT_NEAR(state_of("joint1/position"), rad(-20), 1e-9);
+  EXPECT_NEAR(state_of("joint2/position"), rad(10), 1e-9);
+  EXPECT_NEAR(state_of("joint6/position"), rad(60), 1e-9);
+  // The first command is where the arm is: nothing jumps, nothing is sent.
+  EXPECT_NEAR(commands[0].get_value(), rad(-20), 1e-9);
+  EXPECT_EQ(fake.count("ServoJ"), 0u);
+}
+
+TEST_F(Nova2sSystemTest, FollowsAMovingCommandAndSendsNothingWhileItIsHeld)
+{
+  ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
+  ASSERT_TRUE(activate());
+  ASSERT_EQ(run(600ms, ramp), return_type::OK) << hw->fault();
+  const auto sent = fake.count("ServoJ");
+  EXPECT_GE(sent, 6u);
+  ASSERT_EQ(run(400ms, ramp), return_type::OK) << hw->fault();
+  EXPECT_EQ(fake.count("ServoJ"), sent) << "an unchanged command was streamed";
+  EXPECT_NEAR(fake.q_deg()[0], 5.0, 1e-3);
+  EXPECT_NEAR(state_of("joint1/position"), rad(5.0), 1e-4);
+  for (const auto & s : fake.sentences()) {
+    if (s.rfind("ServoJ(", 0) != 0) {continue;}
+    // t is the time since the previous ServoJ, between T and 2T.
+    auto at = s.find(",t=");
+    ASSERT_NE(at, std::string::npos) << s;
+    const double t = std::stod(s.substr(at + 3));
+    EXPECT_GE(t, 0.040) << s;
+    EXPECT_LE(t, 0.080) << s;
+  }
+  EXPECT_EQ(hw->on_deactivate(state), CallbackReturn::SUCCESS);
+  EXPECT_EQ(fake.count("Stop"), 1u);
+}
+
+TEST_F(Nova2sSystemTest, RefusesAStepLongerThanTheLimitAndNeverSendsIt)
+{
+  ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
+  ASSERT_TRUE(activate());
+  EXPECT_EQ(run(300ms, [](double) {return 10.0;}), return_type::ERROR);
+  EXPECT_NE(hw->fault().find("J1"), std::string::npos) << hw->fault();
+  EXPECT_EQ(fake.count("ServoJ"), 0u);
+  EXPECT_EQ(fake.q_deg()[0], 0.0);
+}
+
+TEST_F(Nova2sSystemTest, StopsWhenAStepTooLongComesMidMotion)
+{
+  ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
+  ASSERT_TRUE(activate());
+  EXPECT_EQ(
+    run(800ms, [](double t) {return t < 0.2 ? 20.0 * t : 30.0;}), return_type::ERROR);
+  std::this_thread::sleep_for(100ms);
+  EXPECT_EQ(fake.count("Stop"), 1u);
+  EXPECT_FALSE(fake.running());
+  EXPECT_LT(fake.q_deg()[0], 5.0);
+}
+
+TEST_F(Nova2sSystemTest, StopsAndNeverResendsWhenServoJIsNotAnswered)
+{
+  fake.knobs.swallow_servoj_after = 3;
+  ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
+  ASSERT_TRUE(activate());
+  EXPECT_EQ(run(1000ms, ramp), return_type::ERROR);
+  EXPECT_NE(hw->fault().find("no reply"), std::string::npos) << hw->fault();
+  std::this_thread::sleep_for(200ms);
+  EXPECT_EQ(fake.count("ServoJ"), 4u) << "the unanswered ServoJ was followed by another";
+  EXPECT_EQ(fake.count("Stop"), 1u);
+  EXPECT_FALSE(fake.running());
+  EXPECT_EQ(hw->on_error(state), CallbackReturn::SUCCESS);
+  EXPECT_EQ(fake.count("Stop"), 1u) << "the stop owed was sent once";
+}
+
+TEST_F(Nova2sSystemTest, SaysWhenTheFirmwareDoesNotKnowServoJ)
+{
+  fake.knobs.servoj_error_id = -10000;
+  ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
+  ASSERT_TRUE(activate());
+  EXPECT_EQ(run(500ms, ramp), return_type::ERROR);
+  EXPECT_NE(hw->fault().find("V4.5.0"), std::string::npos) << hw->fault();
+  EXPECT_EQ(fake.count("ServoJ"), 1u);
+}
+
+TEST_F(Nova2sSystemTest, ReportsErrorWhenTheFeedbackGoesQuietAndStops)
+{
+  ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
+  ASSERT_TRUE(activate());
+  ASSERT_EQ(run(200ms, ramp), return_type::OK) << hw->fault();
+  fake.knobs.feedback_paused = true;
+  const auto quiet = std::chrono::steady_clock::now();
+  EXPECT_EQ(run(500ms, ramp), return_type::ERROR);
+  const auto noticed_ms = std::chrono::duration<double, std::milli>(
+    std::chrono::steady_clock::now() - quiet).count();
+  EXPECT_LT(noticed_ms, 50 + 8 + 16) << "stale_after_ms is 50";
+  EXPECT_NE(hw->fault().find("ms old"), std::string::npos) << hw->fault();
+  // Nothing downstream may read the last position as the arm's.
+  EXPECT_TRUE(std::isnan(state_of("joint1/position")));
+  EXPECT_TRUE(std::isnan(state_of("joint1/velocity")));
+  EXPECT_EQ(hw->on_error(state), CallbackReturn::SUCCESS);
+  EXPECT_TRUE(std::isnan(state_of("joint6/position")));
+  std::this_thread::sleep_for(100ms);
+  EXPECT_EQ(fake.count("Stop"), 1u);
+  // Nobody can SEE it stop without the feedback, and it is not said to have.
+}
+
+TEST_F(Nova2sSystemTest, SendsNothingIntoAnAlarm)
+{
+  ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
+  ASSERT_TRUE(activate());
+  ASSERT_EQ(run(100ms, ramp), return_type::OK) << hw->fault();
+  fake.raise_alarm();
+  EXPECT_EQ(run(300ms, ramp), return_type::ERROR);
+  EXPECT_NE(hw->fault().find("alarm"), std::string::npos) << hw->fault();
+  const auto servoj = fake.count("ServoJ");
+  EXPECT_EQ(hw->on_error(state), CallbackReturn::SUCCESS);
+  EXPECT_EQ(fake.count("Stop"), 0u);
+  EXPECT_EQ(fake.count("ServoJ"), servoj);
+}
+
+TEST_F(Nova2sSystemTest, FaultsWhenSomethingElseMovesTheArm)
+{
+  ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
+  ASSERT_TRUE(activate());
+  ASSERT_EQ(run(400ms, ramp), return_type::OK) << hw->fault();
+  // A command this driver did not send gets a later queue id, and it is seen while the
+  // driver holds its target. (Not when the driver's next ServoJ is accepted first: then the
+  // driver's id is the later one. docs/nova2s-driver-design.md §9.)
+  fake.move_by_itself({6, 0, 0, 0, 0, 0}, 0.5);
+  EXPECT_EQ(run(300ms, ramp), return_type::ERROR);
+  EXPECT_NE(hw->fault().find("something else"), std::string::npos) << hw->fault();
+}
+
+TEST_F(Nova2sSystemTest, ACancelHoldingJustBehindIsFollowedWithinTheLimit)
+{
+  ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
+  ASSERT_TRUE(activate());
+  ASSERT_EQ(run(200ms, ramp), return_type::OK) << hw->fault();
+  // What joint_trajectory_controller does on a cancel: hold at the MEASURED position, which
+  // is behind what was already queued. Here less than one period's travel behind: it is an
+  // ordinary step, and the arm is brought back to it within the velocity limit.
+  const double held_deg = state_of("joint1/position") * 180.0 / kPi;
+  ASSERT_EQ(run(300ms, [&](double) {return held_deg;}), return_type::OK) << hw->fault();
+  EXPECT_EQ(fake.count("Stop"), 0u);
+  EXPECT_NEAR(fake.q_deg()[0], held_deg, 1e-3);
+}
+
+TEST_F(Nova2sSystemTest, ACancelHoldingFurtherBehindStopsTheArmWithoutAnErrorAndTheNextGoalRuns)
+{
+  // The same, with the measured state further behind what was sent: in the bringup against
+  // the fake on 2026-11-05 the controller held 1.33 deg behind. Here the feedback reports the
+  // arm as it was 80 ms ago. Going back there in one ServoJ would be faster than the limit;
+  // it is a stop that was meant.
+  fake.knobs.feedback_lag_ms = 80;
+  ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
+  ASSERT_TRUE(activate());
+  ASSERT_EQ(run(200ms, ramp), return_type::OK) << hw->fault();
+  const double held_deg = state_of("joint1/position") * 180.0 / kPi;
+  ASSERT_EQ(run(300ms, [&](double) {return held_deg;}), return_type::OK) << hw->fault();
+  EXPECT_EQ(fake.count("Stop"), 1u);
+  EXPECT_FALSE(fake.running());
+  const auto servoj = fake.count("ServoJ");
+  const double stopped_at_deg = fake.q_deg()[0];
+  ASSERT_EQ(run(300ms, [&](double) {return held_deg;}), return_type::OK) << hw->fault();
+  EXPECT_EQ(fake.count("ServoJ"), servoj) << "the arm was driven back to the held command";
+  EXPECT_EQ(fake.q_deg()[0], stopped_at_deg);
+  // The next goal starts from the measured state, as the controller's does.
+  const double t0 = 0.8;
+  ASSERT_EQ(
+    run(300ms, [&](double t) {return stopped_at_deg - 10.0 * (t - t0);}), return_type::OK)
+    << hw->fault();
+  EXPECT_GT(fake.count("ServoJ"), servoj);
+  EXPECT_LT(fake.q_deg()[0], stopped_at_deg - 1.0);
+  EXPECT_EQ(fake.count("Stop"), 1u);
+}
+
+TEST_F(Nova2sSystemTest, ACancelWhoseStopIsRefusedIsAnError)
+{
+  fake.knobs.feedback_lag_ms = 80;
+  fake.knobs.stop_error_id = -1;
+  ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
+  ASSERT_TRUE(activate());
+  ASSERT_EQ(run(200ms, ramp), return_type::OK) << hw->fault();
+  const double held_deg = state_of("joint1/position") * 180.0 / kPi;
+  // The queue runs out and the arm comes to rest anyway; that is not the stop that was asked.
+  EXPECT_EQ(run(1500ms, [&](double) {return held_deg;}), return_type::ERROR);
+  EXPECT_NE(hw->fault().find("not seen at rest"), std::string::npos) << hw->fault();
+}
+
+TEST_F(Nova2sSystemTest, ASlowRampPastTheTravelStopsTheArmAtTheEdge)
+{
+  // joint1 is [-150, 150] in the URDF's sense; mapped with direction -1 onto J1, the
+  // controller axis may go to -150 at most. The ramp is slow: every step is within the limit.
+  fake.set_q_deg({-148, 0, 0, 0, 0, 0});
+  ASSERT_EQ(
+    init(commanding_params(dp(), fp()), {1, 2, 3, 4, 5, 6}, {-1, 1, 1, 1, 1, 1}),
+    CallbackReturn::SUCCESS);
+  ASSERT_TRUE(activate());
+  EXPECT_EQ(run(800ms, [](double t) {return 148.0 + 10.0 * t;}), return_type::ERROR);
+  EXPECT_NE(hw->fault().find("outside its travel"), std::string::npos) << hw->fault();
+  std::this_thread::sleep_for(100ms);
+  EXPECT_GE(fake.q_deg()[0], -150.0 - 1e-6);
+  for (const auto & s : fake.sentences()) {
+    if (s.rfind("ServoJ(", 0) != 0) {continue;}
+    EXPECT_GE(std::stod(s.substr(7)), -150.0 - 1e-6) << s;
+  }
+}
+
+TEST_F(Nova2sSystemTest, RefusesToActivateAnArmOutsideItsTravel)
+{
+  fake.set_q_deg({0, 0, 0, 151, 0, 0});
+  ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
+  ASSERT_EQ(hw->on_configure(state), CallbackReturn::SUCCESS);
+  EXPECT_EQ(hw->on_activate(state), CallbackReturn::FAILURE);
+}
+
+TEST_F(Nova2sSystemTest, ACommandQueuedBetweenTwoOfOursIsSeen)
+{
+  ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
+  ASSERT_TRUE(activate());
+  ASSERT_EQ(run(100ms, ramp), return_type::OK) << hw->fault();
+  // Queued behind ours while the driver keeps streaming: the next id of ours skips one.
+  fake.move_by_itself(fake.q_deg(), 0.01);
+  EXPECT_EQ(run(300ms, ramp), return_type::ERROR);
+  EXPECT_NE(hw->fault().find("something else"), std::string::npos) << hw->fault();
+}
+
+TEST_F(Nova2sSystemTest, AStopNotConfirmedIsNotForgottenUntilConfiguredAgain)
+{
+  ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
+  ASSERT_TRUE(activate());
+  ASSERT_EQ(run(150ms, ramp), return_type::OK) << hw->fault();
+  fake.knobs.stop_error_id = -1;
+  EXPECT_EQ(hw->on_deactivate(state), CallbackReturn::SUCCESS);
+  EXPECT_EQ(fake.count("Stop"), 1u);
+  std::this_thread::sleep_for(300ms);  // the queue runs out; the arm is at rest anyway
+  EXPECT_EQ(hw->on_activate(state), CallbackReturn::FAILURE);
+  fake.knobs.stop_error_id = 0;
+  ASSERT_EQ(hw->on_cleanup(state), CallbackReturn::SUCCESS);
+  ASSERT_EQ(hw->on_configure(state), CallbackReturn::SUCCESS);
+  EXPECT_EQ(hw->on_activate(state), CallbackReturn::SUCCESS);
+}
+
+TEST_F(Nova2sSystemTest, StopsWhenTheControllerManagerStopsWriting)
+{
+  ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
+  ASSERT_TRUE(activate());
+  ASSERT_EQ(run(150ms, ramp), return_type::OK) << hw->fault();
+  // The loop stalls; the feedback goes on.
+  std::this_thread::sleep_for(200ms);
+  EXPECT_EQ(fake.count("Stop"), 1u);
+  EXPECT_NE(hw->fault().find("has not written"), std::string::npos) << hw->fault();
+  EXPECT_EQ(run(50ms, ramp), return_type::ERROR);
+}
+
+TEST_F(Nova2sSystemTest, ACommandThatIsNotANumberMidMotionStopsTheArm)
+{
+  ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
+  ASSERT_TRUE(activate());
+  ASSERT_EQ(run(150ms, ramp), return_type::OK) << hw->fault();
+  EXPECT_EQ(run(300ms, [](double) {return NAN;}), return_type::ERROR);
+  EXPECT_NE(hw->fault().find("not a number"), std::string::npos) << hw->fault();
+  std::this_thread::sleep_for(100ms);
+  EXPECT_EQ(fake.count("Stop"), 1u);
+  EXPECT_FALSE(fake.running());
+}
+
+TEST_F(Nova2sSystemTest, DeactivatingMidMotionStopsTheArmAndSeesItAtRest)
+{
+  ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
+  ASSERT_TRUE(activate());
+  ASSERT_EQ(run(150ms, ramp), return_type::OK) << hw->fault();
+  EXPECT_EQ(hw->on_deactivate(state), CallbackReturn::SUCCESS);
+  EXPECT_EQ(fake.count("Stop"), 1u);
+  EXPECT_FALSE(fake.running());
+  EXPECT_LT(fake.q_deg()[0], 5.0);
+}
+
+TEST_F(Nova2sSystemTest, ReadOnlyNeverOpensTheCommandPortAndOffersNothingToCommand)
+{
+  fake.set_q_deg({1, 2, 3, 4, 5, 6});
+  ParamMap params{
+    {"robot_ip", "127.0.0.1"}, {"feedback_port", std::to_string(fp())},
+    {"dashboard_port", std::to_string(dp())}, {"read_only", "true"},
+    {"stale_after_ms", "50"}, {"connect_timeout_ms", "2000"}};
+  ASSERT_EQ(init(params), CallbackReturn::SUCCESS);
+  EXPECT_TRUE(commands.empty());
+  ASSERT_TRUE(activate());
+  ASSERT_EQ(run(100ms, nullptr), return_type::OK);
+  EXPECT_NEAR(state_of("joint3/position"), rad(3), 1e-9);
+  // And the command port is still free for somebody else.
+  TcpSocket other;
+  std::string why;
+  ASSERT_TRUE(other.connect("127.0.0.1", fake.dashboard_port(), 1000, &why));
+  EXPECT_EQ(hw->on_deactivate(state), CallbackReturn::SUCCESS);
+  EXPECT_TRUE(fake.sentences().empty());
+}

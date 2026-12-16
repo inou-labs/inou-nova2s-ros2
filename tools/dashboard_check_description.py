@@ -29,7 +29,7 @@ for i in range(1, 7):
                '<param name="direction">1</param><param name="min_deg">-150</param>'
                '<param name="max_deg">150</param><command_interface name="position"/>'
                '<state_interface name="position"/><state_interface name="velocity"/></joint>')
-# What the dashboard exports, declared as a description should (inou_nova2s_driver/README.md).
+# What the dashboard exports, declared as a description should (nova2s_driver/README.md).
 commands = ["request_kind", "request_terminal", "request_value", "request_seq"]
 states = ["robot_mode", "enable_status", "running_status", "error_status", "collision_state",
           "safety_state", "feedback_age_ms", "request_done", "request_result", "request_value",
@@ -39,7 +39,7 @@ gpio = ('<gpio name="nova2s_dashboard">'
         + "".join(f'<state_interface name="{n}"/>' for n in states) + '</gpio>')
 print(f'<?xml version="1.0"?><robot name="fake_nova2s">{chain}'
       f'<ros2_control name="nova2s" type="system"><hardware>'
-      f'<plugin>inou_nova2s_driver/Nova2sSystem</plugin>{params(arm)}</hardware>{joints}</ros2_control>'
+      f'<plugin>nova2s_driver/Nova2sSystem</plugin>{params(arm)}</hardware>{joints}</ros2_control>'
       f'<ros2_control name="nova2s_dashboard" type="system"><hardware>'
-      f'<plugin>inou_nova2s_driver/Nova2sDashboard</plugin>{params(dash)}</hardware>{gpio}</ros2_control>'
+      f'<plugin>nova2s_driver/Nova2sDashboard</plugin>{params(dash)}</hardware>{gpio}</ros2_control>'
       '</robot>')

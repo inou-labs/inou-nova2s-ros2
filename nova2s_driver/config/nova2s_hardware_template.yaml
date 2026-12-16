@@ -1,0 +1,86 @@
+# The real Dobot Nova 2s — A TEMPLATE, AND IT DOES NOT START AS IT IS.
+#
+#   cp $(ros2 pkg prefix nova2s_driver)/share/nova2s_driver/config/nova2s_hardware_template.yaml \
+#      ~/.config/nova2s/nova2s_hardware.yaml
+#   $EDITOR ~/.config/nova2s/nova2s_hardware.yaml
+#   ros2 launch grinding_robot_bringup nova2s_bringup.launch.py \
+#      use_mock_hardware:=false hardware_file:=$HOME/.config/nova2s/nova2s_hardware.yaml
+#
+# Design and bench procedure: docs/nova2s-driver-design.md (in this repository).
+#
+# The numbers below are PROPOSALS, not defaults: the driver has no default for any of them,
+# and a proposal becomes a setting when somebody who looked signs for it (limits_checked_by,
+# joint_map_checked_by). Values starting with FILL_IN are refused.
+#
+# Before the arm is commanded, a person at the machine has to have:
+#   - put the controller in TCP/IP control mode (this driver never sends RequestControl);
+#   - enabled the arm and cleared any alarm (never sent from here either);
+#   - closed DobotStudio Pro, Inou Robot Studio's `nova2s` adapter and anything else on
+#     port 29999 — the controller takes ONE client there.
+
+hardware:
+  # FILL_IN — the controller's address.
+  robot_ip: FILL_IN_controller_ip
+  # The vendor's ports. Only these two have defaults in the driver.
+  dashboard_port: 29999
+  feedback_port: 30004
+
+  # true: read the 30004 feedback only. 29999 is never opened and no command interface is
+  # offered, so no controller can claim the arm (bench step 2). Set false only after the
+  # joint map below has been checked and signed.
+  read_only: true
+
+  # A packet is due every 8 ms; one older than this is not believed and the hardware goes
+  # to ERROR.
+  stale_after_ms: 50
+  connect_timeout_ms: 3000
+
+  # ── Only read when read_only is false ──────────────────────────────────────────────
+  # One ServoJ every period (T). Each one's t is the time since the previous one, between T
+  # and 2T. NOT MEASURED: ServoJ's reply time on this arm is unknown (bench step 3). MovJ took
+  # 12-26 ms, sometimes over 30 ms.
+  servo_period_ms: 40
+  # ServoJ's own tuning, the vendor's defaults ([20,100] and [200,1000]).
+  servo_aheadtime: 50
+  servo_gain: 500
+  # At most this many ServoJ sent and not yet started. If ROS or this driver dies, the arm
+  # runs on for at most (max_queued_servo + 1) x 2 x servo_period_ms: here 240 ms.
+  max_queued_servo: 2
+  # A command step longer than this x t is REFUSED (the arm is stopped), never clamped. Set it
+  # with margin above the fastest trajectory (about 1.5x): the controller manager's own
+  # jitter lengthens a step too. Also the ceiling on how far the queue can carry the arm
+  # after a death: (2 + 1) x 0.080 s x 30 deg/s = 7.2 deg.
+  max_joint_velocity_deg_s: 30
+  # Below this joint speed, with RunningStatus 0 in two packets in a row, the arm is seen
+  # at rest after Stop(). Measure it on the stationary arm (bench step 2).
+  at_rest_below_deg_s: 0.5
+  # A ServoJ not answered within this stops the arm and ends the activation.
+  reply_timeout_ms: 40
+  # How long Stop() and the arm coming to rest are watched. Stop() took up to 419 ms on a
+  # moving arm.
+  stop_timeout_ms: 1000
+
+  # FILL_IN — who chose the period, the velocity and the timeouts above, having measured
+  # ServoJ's reply time (bench step 3).
+  limits_checked_by: ""
+  # FILL_IN — who moved each joint at the pendant and saw the joint below move the same
+  # way in RViz (bench step 2).
+  joint_map_checked_by: ""
+
+# Which controller axis (J1..J6) each URDF joint is, and its sign:
+#   URDF joint = direction x controller axis.
+# PROPOSAL: the same order and sign. Dobot's own ROS 2 driver sends the URDF's joint1..6 to
+# J1..J6 unchanged, but nobody has checked it on this arm yet.
+#
+# min_deg / max_deg: the travel a command may ask for, in degrees in the URDF's sense (only
+# read when commanding). A target outside it stops the arm, however slowly it is approached;
+# an arm outside it is not activated. PROPOSAL: the limits in Dobot's URDF (joint1/5/6
+# +-360, joint2/3 +-150, joint4 +-152), not checked against the datasheet. Narrow them to
+# what the cell allows (cables, the mortar, the table): limits_checked_by signs for them.
+joints:
+  joint1: {controller_axis: 1, direction: 1, min_deg: -360, max_deg: 360}
+  joint2: {controller_axis: 2, direction: 1, min_deg: -150, max_deg: 150}
+  joint3: {controller_axis: 3, direction: 1, min_deg: -150, max_deg: 150}
+  joint4: {controller_axis: 4, direction: 1, min_deg: -152, max_deg: 152}
+  joint5: {controller_axis: 5, direction: 1, min_deg: -360, max_deg: 360}
+  joint6: {controller_axis: 6, direction: 1, min_deg: -360, max_deg: 360}

@@ -1,0 +1,164 @@
+#include "nova2s_driver/servo_policy.hpp"
+
+#include <cmath>
+#include <cstdio>
+
+namespace nova2s_driver
+{
+
+namespace
+{
+double largest_difference(const std::array<double, 6> & a, const std::array<double, 6> & b)
+{
+  double largest = 0.0;
+  for (std::size_t i = 0; i < 6; ++i) {largest = std::fmax(largest, std::fabs(a[i] - b[i]));}
+  return largest;
+}
+}  // namespace
+
+double as_sent_deg(double deg) {return std::round(deg * 1e4) / 1e4;}
+
+double servo_t_s(double since_previous_s, const ServoLimits & limits)
+{
+  const double t = std::fmin(std::fmax(since_previous_s, limits.period_s), 2.0 * limits.period_s);
+  // 1e-9 so a t that is already a whole millisecond is not pushed to the next one.
+  return std::ceil(t * 1000.0 - 1e-9) / 1000.0;
+}
+
+double here_within_deg(const ServoLimits & limits)
+{
+  return 2.0 * limits.period_s * limits.max_joint_velocity_deg_s;
+}
+
+ServoDecision decide_servo(
+  const std::array<double, 6> & asked_deg, const std::array<double, 6> & measured_deg,
+  const ServoHistory & history, std::uint64_t current_command_id, double since_previous_s,
+  const ServoLimits & limits)
+{
+  // Every check below is on what will be WRITTEN, not on what was asked.
+  std::array<double, 6> command_deg;
+  for (std::size_t i = 0; i < 6; ++i) {command_deg[i] = as_sent_deg(asked_deg[i]);}
+  // No command yet (a controller that is not running leaves NaN): nothing to follow. Once
+  // anything has been sent, a command that is not a number is a fault: holding would let the
+  // queued motion run on with nobody saying so (Codex, on #3).
+  for (double c : command_deg) {
+    if (!std::isfinite(c)) {
+      if (history.any_sent || history.parked) {
+        return {ServoAction::kFault, "the controller commanded a joint position that is not a number"};
+      }
+      return {ServoAction::kHold, "no command"};
+    }
+  }
+
+  // Something else commanding the controller is looked for on EVERY tick once anything was
+  // sent, holding or not: an unchanged target is exactly when another source would move the
+  // arm unnoticed (Codex, on #3).
+  if (history.any_sent && current_command_id > history.last_sent_id) {
+    return {ServoAction::kFault,
+      "the controller is running queue id " + std::to_string(current_command_id) +
+      ", later than any ServoJ this driver sent (" + std::to_string(history.last_sent_id) +
+      "): something else is commanding it"};
+  }
+
+  // Nothing sent yet: the step limit below is measured from where the driver started, so the
+  // arm must still be there. Something that moved it meanwhile (the pendant, another
+  // program) would make the first step a longer travel than it looks (Codex, on #3).
+  if (!history.any_sent && !history.parked) {
+    const double drift = largest_difference(measured_deg, history.last_sent_deg);
+    if (drift > limits.start_drift_deg) {
+      char why[200];
+      std::snprintf(
+        why, sizeof(why),
+        "the arm is %.3f deg from where this driver started and has sent nothing since: "
+        "something else moved it", drift);
+      return {ServoAction::kFault, why};
+    }
+  }
+
+  // Stopped where the arm was, after the controller asked for it. Sending the parked command
+  // would drive the arm back over the distance it took to stop; nothing is sent until the
+  // controller asks for something else (a new trajectory starts from the measured state).
+  if (history.parked) {
+    if (largest_difference(command_deg, history.parked_command_deg) < limits.hold_epsilon_deg) {
+      return {ServoAction::kHold, "parked"};
+    }
+    return {ServoAction::kResume, "the command left the parked one"};
+  }
+
+  double largest_step_deg = 0.0;
+  std::size_t largest_axis = 0;
+  for (std::size_t i = 0; i < 6; ++i) {
+    double step = std::fabs(command_deg[i] - history.last_sent_deg[i]);
+    if (step > largest_step_deg) {
+      largest_step_deg = step;
+      largest_axis = i;
+    }
+  }
+  // Nothing changed: send nothing. Streaming an unchanged target would keep the controller
+  // RUNNING for ever, and the pendant and every other command with it.
+  if (largest_step_deg < limits.hold_epsilon_deg) {return {ServoAction::kHold, "unchanged"};}
+
+  // Outside the travel: refused whatever the step (a slow ramp passes every step check).
+  for (std::size_t i = 0; i < 6; ++i) {
+    if (command_deg[i] < limits.min_deg[i] || command_deg[i] > limits.max_deg[i]) {
+      char why[200];
+      std::snprintf(
+        why, sizeof(why), "J%zu was commanded to %.4f deg, outside its travel [%.3f, %.3f]",
+        i + 1, command_deg[i], limits.min_deg[i], limits.max_deg[i]);
+      return {ServoAction::kFault, why};
+    }
+  }
+
+  // Before the first ServoJ nothing is queued, and the arm moves from where it IS (within
+  // start_drift_deg of where the driver started): the step is the longer of the two
+  // (Codex, on #3).
+  if (!history.any_sent) {
+    for (std::size_t i = 0; i < 6; ++i) {
+      const double from_arm = std::fabs(command_deg[i] - measured_deg[i]);
+      if (from_arm > largest_step_deg) {
+        largest_step_deg = from_arm;
+        largest_axis = i;
+      }
+    }
+  }
+
+  // REFUSED, NOT CLAMPED. A clamped step makes the arm quietly fall behind the trajectory
+  // the controller believes it is following.
+  const double t_s = servo_t_s(since_previous_s, limits);
+  const double allowed_deg = limits.max_joint_velocity_deg_s * t_s;
+  if (largest_step_deg > allowed_deg) {
+    // Except a step BACK TO WHERE THE ARM IS. joint_trajectory_controller holds at the
+    // measured state when a goal is cancelled (and starts a preempting goal there), which is
+    // behind what was queued. Sending it would reverse the arm at up to the queue's lead per
+    // period; Stop() is what was meant.
+    const double from_arm = largest_difference(command_deg, measured_deg);
+    if (from_arm <= here_within_deg(limits) &&
+      from_arm < largest_difference(command_deg, history.last_sent_deg))
+    {
+      return {ServoAction::kStopHere, "the controller asked to hold where the arm is"};
+    }
+    char why[256];
+    std::snprintf(
+      why, sizeof(why),
+      "J%zu would move %.4f deg in one %.0f ms ServoJ, more than %.4f deg "
+      "(max_joint_velocity_deg_s %.3f x t)",
+      largest_axis + 1, largest_step_deg, t_s * 1000.0, allowed_deg,
+      limits.max_joint_velocity_deg_s);
+    return {ServoAction::kFault, why};
+  }
+
+  if (history.any_sent) {
+    // The one running is current_command_id; everything after it is queued, not started.
+    // Before the first of ours starts, the controller still names whatever it ran last.
+    const std::uint64_t not_started = current_command_id < history.first_sent_id ?
+      history.last_sent_id - history.first_sent_id + 1 :
+      history.last_sent_id - current_command_id;
+    if (not_started >= limits.max_queued) {
+      return {ServoAction::kWaitForQueue,
+        std::to_string(not_started) + " ServoJ sent and not started"};
+    }
+  }
+  return {ServoAction::kSend, "", t_s, command_deg};
+}
+
+}  // namespace nova2s_driver

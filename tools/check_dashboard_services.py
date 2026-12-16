@@ -12,8 +12,8 @@ import time
 
 import rclpy
 from controller_manager_msgs.srv import SetHardwareComponentState
-from inou_nova2s_msgs.msg import DashboardResult, SafetyState
-from inou_nova2s_msgs.srv import Power, ReadSignal, SetOutput
+from nova2s_msgs.msg import DashboardResult, SafetyState
+from nova2s_msgs.srv import Power, ReadSignal, SetOutput
 from lifecycle_msgs.msg import State
 from rclpy.node import Node
 
