@@ -45,6 +45,7 @@ DobotStudio Pro、Inou Robot Studio の `nova2s` アダプタ、Dobot の ROS �
 ## ダッシュボードの GPIO
 
 接頭辞は `<ros2_control name>` で、たとえば `nova2s_dashboard/request_seq` になる。
+記述では、同じ名前の `<gpio>` に下の command・state のインタフェースをすべて書く（例は `tools/dashboard_check_description.py`）。
 
 | 種類 | 名前 | 意味 |
 |---|---|---|
@@ -76,7 +77,7 @@ DobotStudio Pro、Inou Robot Studio の `nova2s` アダプタ、Dobot の ROS �
 - 同じコントローラの腕のコンポーネントが2つあれば、servo できるのは1つだけ。止めたと言えるのも、servo している本人だけ。
 - 出力を設定したら `GetDO` で読み返す。
 
-`request_seq` を書いてサービスにするコントローラは、まだ無い（次の PR）。
+`request_seq` を書いてサービスにするのは、同じリポジトリの `inou_nova2s_controllers/DashboardController`（設定とサービスは `inou_nova2s_controllers/README.md`）。
 
 <hardware> の項目は次のとおり。端子の数には既定値が無い。制御盤ごとに違うため。
 
