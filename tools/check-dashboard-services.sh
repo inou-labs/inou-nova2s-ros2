@@ -59,7 +59,9 @@ YAML
 ros2 run robot_state_publisher robot_state_publisher --ros-args \
   -p robot_description:="$(cat "${WORK}/robot.urdf")" > "${WORK}/rsp.log" 2>&1 &
 PIDS="$PIDS $!"
+# Humble listens on ~/robot_description, Jazzy on robot_description: both made /robot_description.
 ros2 run controller_manager ros2_control_node --ros-args \
+  -r /controller_manager/robot_description:=/robot_description \
   --params-file "${WORK}/controllers.yaml" > "${WORK}/cm.log" 2>&1 &
 PIDS="$PIDS $!"
 sleep 2
