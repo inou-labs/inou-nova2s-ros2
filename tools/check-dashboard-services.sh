@@ -10,13 +10,12 @@ WS="${1:?usage: $0 <colcon workspace with inou_nova2s_driver built with BUILD_TE
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Every address it uses is 127.0.0.1 (dashboard_check_description.py), where no arm can be.
-# Beyond that, it runs only with no network but loopback, except on CI (GitHub's runner,
-# which has no route to a cell). Fails closed: unreadable is refused.
-if [[ "${CI:-}" != "true" ]]; then
-  if [[ ! -d /sys/class/net ]] || ls /sys/class/net | grep -v -x lo | grep -q .; then
-    echo "refusing: this machine has a network besides loopback (run it in docker --network none)" >&2
-    exit 2
-  fi
+# Beyond that, it runs only where there is no network but loopback, CI included (CI runs it
+# through tools/ci-dashboard-e2e.sh, in a container taken off its network). Fails closed:
+# unreadable is refused.
+if [[ ! -d /sys/class/net ]] || ls /sys/class/net | grep -v -x lo | grep -q .; then
+  echo "refusing: this machine has a network besides loopback (run it in docker --network none)" >&2
+  exit 2
 fi
 
 # ROS discovery stays on this machine too, so a service it calls cannot reach another host's

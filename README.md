@@ -22,5 +22,5 @@ Dobot Nova 2s の ROS 2（Jazzy・Humble）ドライバ。
 ```bash
 colcon build --cmake-args -DBUILD_TESTING=ON
 colcon test && colcon test-result --verbose
-tools/check-dashboard-services.sh "$PWD"   # ネットワークの無いコンテナで（CI では CI=true）
+tools/check-dashboard-services.sh "$PWD"   # ネットワークの無いコンテナで。CI は tools/ci-dashboard-e2e.sh <distro>
 ```
