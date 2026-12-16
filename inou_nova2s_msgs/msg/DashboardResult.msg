@@ -16,7 +16,8 @@ uint8 CONTROLLER_REFUSED=10
 uint8 NO_ANSWER=11
 uint8 NOT_REACHED=12
 uint8 STILL_IN_ALARM=13
-# The arm moved after ClearError(); Stop() was sent; whether it stopped is unknown.
+# The arm moved after ClearError(); Stop() was tried. Whether it was sent and whether the arm
+# stopped are unknown.
 uint8 MOVED_AFTER_CLEAR=14
 uint8 READBACK_DIFFERS=15
 uint8 CANCELLED=16                   # taken, then the dashboard hardware was deactivated before it started

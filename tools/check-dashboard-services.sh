@@ -19,6 +19,14 @@ if [[ "${CI:-}" != "true" ]]; then
   fi
 fi
 
+# ROS discovery stays on this machine too, so a service it calls cannot reach another host's
+# node of the same name (Humble: ROS_LOCALHOST_ONLY; Jazzy: the discovery range), and a
+# domain of its own keeps it apart from anything else running here.
+export ROS_LOCALHOST_ONLY=1
+export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+unset ROS_STATIC_PEERS
+export ROS_DOMAIN_ID="${ROS_DOMAIN_ID_FOR_CHECK:-77}"
+
 set +u
 # shellcheck disable=SC1091
 source "${WS}/install/setup.bash"

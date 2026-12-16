@@ -54,7 +54,7 @@ std::string meaning_of(std::uint8_t code)
     case DashboardResult::NO_ANSWER: return "no reply in time: it may or may not have run (read the state to know); the next request opens a new connection";
     case DashboardResult::NOT_REACHED: return "taken, but the mode asked for was not seen in time (value: the mode seen)";
     case DashboardResult::STILL_IN_ALARM: return "ClearError() was taken but the alarm is still there";
-    case DashboardResult::MOVED_AFTER_CLEAR: return "the arm moved after ClearError(); Stop() was sent; whether it stopped is unknown";
+    case DashboardResult::MOVED_AFTER_CLEAR: return "the arm moved after ClearError(); Stop() was tried; whether it was sent and the arm stopped is unknown";
     case DashboardResult::READBACK_DIFFERS: return "the output read back is not what was set";
     case DashboardResult::CANCELLED: return "the dashboard hardware was deactivated before this started; not sent";
     case DashboardResult::NOT_ANSWERED_BY_HARDWARE: return "the hardware did not answer in time (or this controller is not active); whether it ran is unknown";
