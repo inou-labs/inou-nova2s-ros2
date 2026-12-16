@@ -53,6 +53,8 @@ public:
     std::chrono::steady_clock::time_point last_at{};  // when `last` arrived
   };
   void mark(double at_rest_below_deg_s);
+  // Packets read after `end` no longer count, and the silence is measured up to it.
+  void end_window_at(std::chrono::steady_clock::time_point end);
   SinceMark since_mark() const;
 
   bool connected() const {return connected_.load();}
@@ -72,6 +74,7 @@ private:
   bool marking_ = false;
   double mark_threshold_deg_s_ = 0.0;
   std::chrono::steady_clock::time_point last_arrival_{};
+  std::chrono::steady_clock::time_point window_end_ = std::chrono::steady_clock::time_point::max();
   SinceMark since_mark_;
   std::string problem_;
 };

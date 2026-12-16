@@ -78,6 +78,8 @@ void FeedbackReader::run()
       return;
     }
     buffer.insert(buffer.end(), chunk, chunk + n);
+    // When these bytes were read: what the watch since mark() goes by (Codex, on #2, round 8).
+    const auto arrived = std::chrono::steady_clock::now();
     // DRAIN what is already waiting before believing anything. After this thread was late
     // (scheduling, a busy machine) the socket holds a backlog, and its oldest packets would
     // otherwise be stamped "now" and read as the arm's present state (Codex, on #3).
@@ -105,7 +107,8 @@ void FeedbackReader::run()
       if (decoded) {
         newest = decoded;
         std::lock_guard<std::mutex> lock(mutex_);
-        if (marking_) {
+        // Content, count, time and gap together, and only packets read within the window.
+        if (marking_ && arrived <= window_end_) {
           bool moving = decoded->running_status != 0;
           for (double v : decoded->qd_actual_deg_s) {
             if (!(std::fabs(v) < mark_threshold_deg_s_)) {moving = true;}
@@ -113,6 +116,11 @@ void FeedbackReader::run()
           since_mark_.moved = since_mark_.moved || moving;
           ++since_mark_.packets;
           since_mark_.last = *decoded;
+          since_mark_.last_at = arrived;
+          since_mark_.longest_gap_ms = std::max(
+            since_mark_.longest_gap_ms,
+            std::chrono::duration<double, std::milli>(arrived - last_arrival_).count());
+          last_arrival_ = arrived;
         }
       } else {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -124,13 +132,6 @@ void FeedbackReader::run()
       const auto now = std::chrono::steady_clock::now();
       latest_ = FeedbackSample{*newest, now};
       ++packets_;
-      if (marking_) {
-        since_mark_.last_at = now;
-        since_mark_.longest_gap_ms = std::max(
-          since_mark_.longest_gap_ms,
-          std::chrono::duration<double, std::milli>(now - last_arrival_).count());
-        last_arrival_ = now;
-      }
     }
   }
 }
@@ -141,7 +142,14 @@ void FeedbackReader::mark(double at_rest_below_deg_s)
   marking_ = true;
   mark_threshold_deg_s_ = at_rest_below_deg_s;
   last_arrival_ = std::chrono::steady_clock::now();
+  window_end_ = std::chrono::steady_clock::time_point::max();
   since_mark_ = SinceMark{};
+}
+
+void FeedbackReader::end_window_at(std::chrono::steady_clock::time_point end)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  window_end_ = end;
 }
 
 FeedbackReader::SinceMark FeedbackReader::since_mark() const
@@ -150,7 +158,8 @@ FeedbackReader::SinceMark FeedbackReader::since_mark() const
   SinceMark out = since_mark_;
   out.longest_gap_ms = std::max(
     out.longest_gap_ms,
-    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - last_arrival_).count());
+    std::chrono::duration<double, std::milli>(
+      std::min(std::chrono::steady_clock::now(), window_end_) - last_arrival_).count());
   return out;
 }
 
