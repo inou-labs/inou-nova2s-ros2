@@ -78,7 +78,7 @@ enum class RequestResult : int
                            // step until the hardware is configured again.
   kNotReached = 12,        // taken, but the mode asked for was not seen within power_timeout_ms
   kStillInAlarm = 13,      // ClearError() taken, the alarm is still there
-  kMovedAfterClear = 14,   // the arm moved after ClearError(); Stop() was sent; state unknown
+  kMovedAfterClear = 14,   // the arm moved after ClearError(); Stop() was tried; sent or not, stopped or not, unknown
   kReadbackDiffers = 15,   // the output read back is not what was set
   kCancelled = 16,         // taken, then the dashboard was deactivated before it started
 };
@@ -142,7 +142,7 @@ private:
   Outcome clear_error(std::unique_lock<std::mutex> & lock);
   // Watches 30004 from `since` for `window_ms`, stopping the arm at the first motion. Every
   // gap longer than stale_after_ms ends it as not seen.
-  enum class Watch { kStillAtRest, kMovedAndStopSent, kNotSeen };
+  enum class Watch { kStillAtRest, kMovedAndStopTried, kNotSeen };
   Watch watch_at_rest(std::chrono::steady_clock::time_point since, int window_ms,
     std::chrono::steady_clock::time_point answered_at, std::optional<Feedback> * last_seen);
   Outcome io(const Request & request, RequestKind kind);
