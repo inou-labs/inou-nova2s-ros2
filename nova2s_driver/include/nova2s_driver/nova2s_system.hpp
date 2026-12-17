@@ -15,6 +15,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -83,6 +84,13 @@ private:
   std::array<double, 6> position_states_rad_{};
   std::array<double, 6> velocity_states_rad_s_{};
   std::array<double, 6> position_commands_rad_{};
+  // The last few positions read() gave the controller (URDF order), newest at recent_next_ - 1,
+  // and a command that equalled one of them on the previous write(): see ReadingMatch.
+  static constexpr std::size_t kRecentReadings = 8;
+  std::array<std::array<double, 6>, kRecentReadings> recent_states_rad_{};
+  ReadingMatch match_reading(const std::array<double, 6> & command_rad);  // write() only
+  std::size_t recent_next_ = 0;
+  std::optional<std::array<double, 6>> reading_command_rad_;
 
   FeedbackReader feedback_;
   std::shared_ptr<SharedLink> link_;  // non-null from on_configure to on_cleanup, commanding only
@@ -103,6 +111,7 @@ private:
   // mutex_: two hardware components in one process must not share one (Codex, on #3).
   std::condition_variable wake_;
   std::array<double, 6> latest_command_deg_{};  // controller order, handed to the servo thread
+  ReadingMatch latest_command_reading_ = ReadingMatch::kNo;  // with it
   std::chrono::steady_clock::time_point latest_command_at_{};  // when write() last ran
   std::string fault_;
   ServoHistory history_;  // servo thread only, once it runs

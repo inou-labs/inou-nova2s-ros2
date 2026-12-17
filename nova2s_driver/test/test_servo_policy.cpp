@@ -179,6 +179,43 @@ TEST(ServoPolicy, StopsHereWhenTheCommandGoesBackToWhereTheArmIs)
   EXPECT_NE(d.why.find("would move"), std::string::npos) << d.why;
 }
 
+TEST(ServoPolicy, StopsHereWhenTheControllerHoldsAtAReadingHoweverSmallTheWayBack)
+{
+  // The cancel above with the template's 68 deg/s: 1.4 deg back is within 2.72 deg per ServoJ,
+  // so the step check alone would send it and drive the arm on and then back (Codex, on #6).
+  ServoLimits fast = kLimits;
+  fast.max_joint_velocity_deg_s = 68.0;
+  ServoHistory h;
+  h.any_sent = true;
+  h.last_sent_deg = {4.4, 0, 0, 0, 0, 0};
+  const std::array<double, 6> measured{3.3, 0, 0, 0, 0, 0};
+  const std::array<double, 6> held{3.0, 0, 0, 0, 0, 0};
+  EXPECT_EQ(
+    decide_servo(held, measured, h, 0, 0.04, fast, ReadingMatch::kHeld).action,
+    ServoAction::kStopHere);
+  // A reading only this cycle may be a new goal starting from the state: wait a tick.
+  EXPECT_EQ(
+    decide_servo(held, measured, h, 0, 0.04, fast, ReadingMatch::kFirstCycle).action,
+    ServoAction::kHold);
+  // Also a tiny way back, at 30 deg/s.
+  ServoHistory near = h;
+  near.last_sent_deg = {3.1, 0, 0, 0, 0, 0};
+  EXPECT_EQ(
+    decide_servo(held, measured, near, 0, 0.04, kLimits, ReadingMatch::kHeld).action,
+    ServoAction::kStopHere);
+  // Nothing sent yet (activation, or a resume): the controller holds at the state, nothing is
+  // queued, there is nothing to stop.
+  ServoHistory fresh;
+  fresh.last_sent_deg = {3.0, 0, 0, 0, 0, 0};
+  EXPECT_EQ(
+    decide_servo(held, {3.0, 0, 0, 0, 0, 0}, fresh, 0, 0.04, fast, ReadingMatch::kHeld).action,
+    ServoAction::kHold);
+  EXPECT_EQ(
+    decide_servo({3.5, 0, 0, 0, 0, 0}, {3.0, 0, 0, 0, 0, 0}, fresh, 0, 0.04, fast,
+      ReadingMatch::kFirstCycle).action,
+    ServoAction::kSend);
+}
+
 TEST(ServoPolicy, SendsNothingWhileParkedAndResumesWhenTheCommandLeaves)
 {
   ServoHistory h;

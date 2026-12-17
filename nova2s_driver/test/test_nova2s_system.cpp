@@ -281,18 +281,44 @@ TEST_F(Nova2sSystemTest, FaultsWhenSomethingElseMovesTheArm)
   EXPECT_NE(hw->fault().find("something else"), std::string::npos) << hw->fault();
 }
 
-TEST_F(Nova2sSystemTest, ACancelHoldingJustBehindIsFollowedWithinTheLimit)
+TEST_F(Nova2sSystemTest, ACancelHoldingJustBehindStopsTheArmInsteadOfDrivingItBack)
 {
   ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
   ASSERT_TRUE(activate());
   ASSERT_EQ(run(200ms, ramp), return_type::OK) << hw->fault();
   // What joint_trajectory_controller does on a cancel: hold at the MEASURED position, which
-  // is behind what was already queued. Here less than one period's travel behind: it is an
-  // ordinary step, and the arm is brought back to it within the velocity limit.
+  // is behind what was already queued. Here less than one period's travel behind, within the
+  // step limit: still a stop, not a way back (Codex, on #6; before, it was driven back).
   const double held_deg = state_of("joint1/position") * 180.0 / kPi;
+  const auto servoj = fake.count("ServoJ");
   ASSERT_EQ(run(300ms, [&](double) {return held_deg;}), return_type::OK) << hw->fault();
+  EXPECT_EQ(fake.count("Stop"), 1u);
+  EXPECT_LE(fake.count("ServoJ"), servoj + 1) << "the arm was driven back to the held command";
+  EXPECT_GT(fake.q_deg()[0], held_deg);
+}
+
+TEST_F(Nova2sSystemTest, ANewGoalStartingFromTheStateIsFollowedWithoutAStop)
+{
+  // A preempting goal (a jog's next segment): its first sample is the state the controller
+  // read, for one cycle, then it moves on. That is no hold.
+  ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
+  ASSERT_TRUE(activate());
+  ASSERT_EQ(run(200ms, ramp), return_type::OK) << hw->fault();
+  for (int k = 0; k < 5; ++k) {
+    bool first = true;
+    double from_deg = 0.0;
+    ASSERT_EQ(
+      run(120ms, [&](double t) {
+        if (first) {
+          first = false;
+          from_deg = state_of("joint1/position") * 180.0 / kPi;
+          return from_deg;
+        }
+        return std::min(15.0, 20.0 * t);
+      }), return_type::OK) << hw->fault();
+  }
   EXPECT_EQ(fake.count("Stop"), 0u);
-  EXPECT_NEAR(fake.q_deg()[0], held_deg, 1e-3);
+  EXPECT_GT(fake.q_deg()[0], 6.0);
 }
 
 TEST_F(Nova2sSystemTest, ACancelHoldingFurtherBehindStopsTheArmWithoutAnErrorAndTheNextGoalRuns)

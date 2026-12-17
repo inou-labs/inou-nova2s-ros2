@@ -29,9 +29,20 @@ enum class ServoAction
   kSend,          // send ServoJ(command)
   kHold,          // the command has not changed (or is still the one parked at): send nothing
   kWaitForQueue,  // the controller has not started enough of what was sent: send nothing yet
-  kStopHere,      // the command went back to where the arm IS: Stop(), then park
+  kStopHere,      // the command went back to where the arm IS (or was read): Stop(), then park
   kResume,        // the command left the parked one: restart from the measured position
   kFault,         // stop and report ERROR; `why` says what
+};
+
+// Whether the command is a position the arm was READ at. joint_trajectory_controller copies
+// the state it read into its command, unchanged, in two places: on a cancel or an abort it
+// holds there (set_hold_position), and a new goal's first sample is that state. Nothing else
+// it commands equals a reading. The two are told apart by whether the command stays.
+enum class ReadingMatch
+{
+  kNo,          // not a reading
+  kFirstCycle,  // equals a recent reading, this controller cycle only (so far)
+  kHeld,        // equals a reading and has stayed there for more than one controller cycle
 };
 
 struct ServoDecision
@@ -75,7 +86,7 @@ double here_within_deg(const ServoLimits & limits);
 ServoDecision decide_servo(
   const std::array<double, 6> & command_deg, const std::array<double, 6> & measured_deg,
   const ServoHistory & history, std::uint64_t current_command_id, double since_previous_s,
-  const ServoLimits & limits);
+  const ServoLimits & limits, ReadingMatch reading = ReadingMatch::kNo);
 
 }  // namespace nova2s_driver
 

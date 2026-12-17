@@ -33,7 +33,7 @@ double here_within_deg(const ServoLimits & limits)
 ServoDecision decide_servo(
   const std::array<double, 6> & asked_deg, const std::array<double, 6> & measured_deg,
   const ServoHistory & history, std::uint64_t current_command_id, double since_previous_s,
-  const ServoLimits & limits)
+  const ServoLimits & limits, ReadingMatch reading)
 {
   // Every check below is on what will be WRITTEN, not on what was asked.
   std::array<double, 6> command_deg;
@@ -107,6 +107,19 @@ ServoDecision decide_servo(
         i + 1, command_deg[i], limits.min_deg[i], limits.max_deg[i]);
       return {ServoAction::kFault, why};
     }
+  }
+
+  // The controller holds where the arm was read (a cancel or an abort), while what was sent is
+  // still ahead of it. Sending it would drive the arm on and then back; Stop() is what was
+  // meant, however small the way back (the step check below catches only a long one: with a
+  // high max_joint_velocity_deg_s it would let a slow cancel reverse the arm; Codex, on #6).
+  // A command that is a reading only this controller cycle may be a new goal starting from the
+  // state: one tick is waited to see which (servo_t_s carries the longer step).
+  if (history.any_sent && reading == ReadingMatch::kHeld) {
+    return {ServoAction::kStopHere, "the controller holds where the arm was read"};
+  }
+  if (history.any_sent && reading == ReadingMatch::kFirstCycle) {
+    return {ServoAction::kHold, "the command is a reading the controller just took"};
   }
 
   // Before the first ServoJ nothing is queued, and the arm moves from where it IS (within
