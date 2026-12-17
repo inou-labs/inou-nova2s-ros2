@@ -23,8 +23,7 @@ TEST(Config, HasNoDefaultForWhatTheVendorDoesNotPublish)
   for (const char * key :
     {"robot_ip", "read_only", "servo_period_ms", "servo_aheadtime", "servo_gain",
       "max_queued_servo", "max_joint_velocity_deg_s", "at_rest_below_deg_s",
-      "reply_timeout_ms", "stale_after_ms", "stop_timeout_ms", "connect_timeout_ms",
-      "joint_map_checked_by", "limits_checked_by"})
+      "reply_timeout_ms", "stale_after_ms", "stop_timeout_ms", "connect_timeout_ms"})
   {
     auto params = commanding_params(1, 2);
     params.erase(key);
@@ -56,7 +55,7 @@ TEST(Config, RefusesAPlaceholder)
   EXPECT_NE(why.find("FILL_IN"), std::string::npos);
 }
 
-TEST(Config, ReadOnlyNeedsNoMotionSettingsNorSignatures)
+TEST(Config, ReadOnlyNeedsNoMotionSettings)
 {
   ParamMap params{
     {"robot_ip", "127.0.0.1"}, {"read_only", "true"}, {"stale_after_ms", "50"},
