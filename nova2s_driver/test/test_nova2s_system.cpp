@@ -325,6 +325,22 @@ TEST_F(Nova2sSystemTest, AShortHoldIsStoppedEvenWhenTheNextGoalMovesOnBeforeTheS
   EXPECT_GT(fake.q_deg()[0], from_deg + 1.0);
 }
 
+TEST_F(Nova2sSystemTest, AfterAShortHoldTheNextGoalsEndIsStillReached)
+{
+  // The same, with a next goal that is at its end at once: the stop parks at the hold, so the
+  // end is a new command and is followed (Codex, on #6: it was parked at the end and never sent).
+  fake.knobs.feedback_lag_ms = 40;
+  ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
+  ASSERT_TRUE(activate());
+  ASSERT_EQ(run(200ms, ramp), return_type::OK) << hw->fault();
+  const double held_deg = state_of("joint1/position") * 180.0 / kPi;
+  ASSERT_EQ(run(16ms, [&](double) {return held_deg;}), return_type::OK) << hw->fault();
+  const double end_deg = held_deg + 2.0;  // beyond where the queue had carried the arm, within a step
+  ASSERT_EQ(run(800ms, [&](double) {return end_deg;}), return_type::OK) << hw->fault();
+  EXPECT_EQ(fake.count("Stop"), 1u);
+  EXPECT_NEAR(fake.q_deg()[0], end_deg, 1e-3);
+}
+
 TEST_F(Nova2sSystemTest, ANewGoalStartingFromTheStateIsFollowedWithoutAStop)
 {
   // A preempting goal (a jog's next segment): its first sample is the state the controller

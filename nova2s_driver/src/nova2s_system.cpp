@@ -394,7 +394,11 @@ return_type Nova2sSystem::write(const rclcpp::Time &, const rclcpp::Duration &)
   latest_command_reading_ = reading;
   // A hold seen here is kept for the servo thread even if the next goal moves the command on
   // before it looks (it looks every servo period, this runs every controller cycle; Codex, on #6).
-  if (reading == ReadingMatch::kHeld) {hold_seen_ = true;}
+  // With its position: a stop for it parks at the hold, not at where the next goal has gone.
+  if (reading == ReadingMatch::kHeld) {
+    hold_seen_ = true;
+    hold_command_deg_ = command;
+  }
   latest_command_at_ = Clock::now();
   return return_type::OK;
 }
@@ -568,8 +572,12 @@ void Nova2sSystem::servo_loop()
     {
       std::lock_guard<std::mutex> lock(mutex_);
       command = latest_command_deg_;
-      reading = hold_seen_ ? ReadingMatch::kHeld : latest_command_reading_;
-      hold_seen_ = false;
+      reading = latest_command_reading_;
+      if (hold_seen_) {
+        command = hold_command_deg_;
+        reading = ReadingMatch::kHeld;
+        hold_seen_ = false;
+      }
       command_at = latest_command_at_;
     }
     // The controller manager calls write() every cycle. A command older than stale_after_ms
