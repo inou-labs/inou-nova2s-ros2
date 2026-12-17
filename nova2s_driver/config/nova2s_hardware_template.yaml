@@ -50,9 +50,11 @@ hardware:
   max_queued_servo: 2
   # A command step longer than this x t is REFUSED (the arm is stopped), never clamped. Set it
   # with margin above the fastest trajectory (about 1.5x): the controller manager's own
-  # jitter lengthens a step too. Also the ceiling on how far the queue can carry the arm
-  # after a death: (2 + 1) x 0.080 s x 30 deg/s = 7.2 deg.
-  max_joint_velocity_deg_s: 30
+  # jitter lengthens a step too. 68 is about 1.5x the supervisor's 45 deg/s ceiling
+  # (inou-robot-studio-ros2 config/nova2s.yaml, the old Robot Studio real cell's limit).
+  # Also the ceiling on how far the queue can carry the arm after a death:
+  # (2 + 1) x 0.080 s x 68 deg/s = 16.3 deg (7.2 deg at 30 deg/s).
+  max_joint_velocity_deg_s: 68
   # Below this joint speed, with RunningStatus 0 in two packets in a row, the arm is seen
   # at rest after Stop(). Measure it on the stationary arm (bench step 2).
   at_rest_below_deg_s: 0.5
