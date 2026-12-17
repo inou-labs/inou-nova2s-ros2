@@ -297,6 +297,14 @@ TEST_F(Nova2sSystemTest, ACancelHoldingJustBehindStopsTheArmInsteadOfDrivingItBa
   EXPECT_LE(fake.count("Stop"), 1u);
   EXPECT_LE(fake.count("ServoJ"), servoj + 1) << "the arm was driven back to the held command";
   EXPECT_GT(fake.q_deg()[0], held_deg);
+  // Not even one ServoJ goes back: the ramp only rises, so every target is above the last.
+  double last_deg = -1e9;
+  for (const auto & s : fake.sentences()) {
+    if (s.rfind("ServoJ(", 0) != 0) {continue;}
+    const double target_deg = std::stod(s.substr(7));
+    EXPECT_GE(target_deg, last_deg) << "a ServoJ went back: " << s;
+    last_deg = target_deg;
+  }
 }
 
 TEST_F(Nova2sSystemTest, AShortHoldIsStoppedEvenWhenTheNextGoalMovesOnBeforeTheServoLooks)
