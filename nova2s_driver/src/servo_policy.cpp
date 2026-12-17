@@ -97,9 +97,14 @@ ServoDecision decide_servo(
   // small the way back and even when the hold is the last point sent: the step check below
   // catches only a long way back, and with a high max_joint_velocity_deg_s it would let a slow
   // cancel drive the arm on and then back (Codex, on #6). An arm at rest with nothing queued
-  // is not stopped: a trajectory may start with a pause at the state.
-  if (history.any_sent && reading == ReadingMatch::kHeld && (!arm_at_rest || not_started > 0)) {
-    return {ServoAction::kStopHere, "the controller holds where the arm was read"};
+  // is not stopped (a trajectory may start with a pause at the state), and nothing is sent to
+  // it either: the queue may have run out past the hold before this tick looked, and a step
+  // to the hold would drive the arm back (Codex, on #6).
+  if (history.any_sent && reading == ReadingMatch::kHeld) {
+    if (!arm_at_rest || not_started > 0) {
+      return {ServoAction::kStopHere, "the controller holds where the arm was read"};
+    }
+    return {ServoAction::kHold, "the controller holds where the arm was read; the arm is at rest"};
   }
 
   double largest_step_deg = 0.0;

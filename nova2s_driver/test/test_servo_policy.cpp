@@ -217,11 +217,13 @@ TEST(ServoPolicy, StopsHereWhenTheControllerHoldsAtAReadingHoweverSmallTheWayBac
   EXPECT_EQ(
     decide_servo(held, held, back, 110, 0.04, fast, ReadingMatch::kHeld, true).action,
     ServoAction::kHold);
-  ServoHistory settled = back;
-  settled.last_sent_deg = {3.0005, 0, 0, 0, 0, 0};
+  // Nor is anything sent back to the hold: the queue ran out at 4.0 before this tick looked.
+  ServoHistory ran_out = back;
+  ran_out.last_sent_deg = {4.0, 0, 0, 0, 0, 0};
   EXPECT_EQ(
-    decide_servo(held, held, settled, 110, 0.04, fast, ReadingMatch::kHeld, true).action,
-    ServoAction::kSend);
+    decide_servo(held, {4.0, 0, 0, 0, 0, 0}, ran_out, 110, 0.04, fast, ReadingMatch::kHeld, true)
+    .action,
+    ServoAction::kHold);
   // Nothing sent yet (activation, or a resume): the controller holds at the state, nothing is
   // queued, there is nothing to stop.
   ServoHistory fresh;
