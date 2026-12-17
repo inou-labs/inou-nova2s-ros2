@@ -304,11 +304,13 @@ TEST_F(Nova2sSystemTest, ANewGoalStartingFromTheStateIsFollowedWithoutAStop)
   ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
   ASSERT_TRUE(activate());
   ASSERT_EQ(run(200ms, ramp), return_type::OK) << hw->fault();
-  for (int k = 0; k < 5; ++k) {
+  // The servo thread looks every 40 ms and the reading lasts one 8 ms cycle: many goals, so
+  // that it is seen (a wrong stop on it would show as a Stop()).
+  for (int k = 0; k < 25; ++k) {
     bool first = true;
     double from_deg = 0.0;
     ASSERT_EQ(
-      run(120ms, [&](double t) {
+      run(24ms, [&](double t) {
         if (first) {
           first = false;
           from_deg = state_of("joint1/position") * 180.0 / kPi;

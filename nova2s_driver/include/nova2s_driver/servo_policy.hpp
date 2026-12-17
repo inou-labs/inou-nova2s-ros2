@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace nova2s_driver
@@ -45,6 +46,23 @@ enum class ReadingMatch
   kHeld,        // equals a reading and has stayed there for more than one controller cycle
 };
 
+// Tells write()'s command apart, in URDF radians: read() hands it every reading it gives the
+// controller (saw), write() asks about each command (classify), once per controller cycle.
+class ReadingMatcher
+{
+public:
+  void saw(const std::array<double, 6> & reading_rad);
+  ReadingMatch classify(const std::array<double, 6> & command_rad);
+  void reset();
+
+private:
+  // The controller holds at the state of the cycle before a cancel: a few cycles are kept.
+  static constexpr std::size_t kKept = 8;
+  std::array<std::array<double, 6>, kKept> recent_{};
+  std::size_t seen_ = 0;
+  std::optional<std::array<double, 6>> matched_;  // the command that matched last cycle
+};
+
 struct ServoDecision
 {
   ServoAction action = ServoAction::kHold;
@@ -83,10 +101,12 @@ double here_within_deg(const ServoLimits & limits);
 // `command_deg` and `measured_deg` in controller axis order. `current_command_id` is
 // CurrentCommandId from the latest feedback packet: the queue id the controller runs now.
 // `since_previous_s`: since the previous ServoJ was sent (or the activation, or the resume).
+// `reading`: from ReadingMatcher. `arm_at_rest`: RunningStatus 0 and every joint slower than
+// at_rest_below_deg_s in the latest packet.
 ServoDecision decide_servo(
   const std::array<double, 6> & command_deg, const std::array<double, 6> & measured_deg,
   const ServoHistory & history, std::uint64_t current_command_id, double since_previous_s,
-  const ServoLimits & limits, ReadingMatch reading = ReadingMatch::kNo);
+  const ServoLimits & limits, ReadingMatch reading = ReadingMatch::kNo, bool arm_at_rest = true);
 
 }  // namespace nova2s_driver
 

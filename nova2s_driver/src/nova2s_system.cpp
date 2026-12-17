@@ -1,7 +1,6 @@
 #include "nova2s_driver/nova2s_system.hpp"
 
 #include <chrono>
-#include <algorithm>
 #include <cmath>
 #include <condition_variable>
 #include <limits>
@@ -288,7 +287,7 @@ CallbackReturn Nova2sSystem::on_activate(const rclcpp_lifecycle::State &)
 
   // The first command is where the arm IS, so nothing jumps when a controller starts.
   position_commands_rad_ = position_states_rad_;
-  reading_command_rad_.reset();
+  reading_matcher_.reset();
   {
     std::lock_guard<std::mutex> lock(mutex_);
     latest_command_deg_ = f.q_actual_deg;
@@ -366,8 +365,7 @@ return_type Nova2sSystem::read(const rclcpp::Time &, const rclcpp::Duration &)
   }
   position_states_rad_ = to_urdf_rad(sample->feedback.q_actual_deg);
   velocity_states_rad_s_ = to_urdf_rad(sample->feedback.qd_actual_deg_s);
-  recent_states_rad_[recent_next_ % kRecentReadings] = position_states_rad_;
-  ++recent_next_;
+  reading_matcher_.saw(position_states_rad_);
   const bool commanding = active_ && !config_.read_only;
   std::string reason = judge_feedback(*sample, commanding);
   if (!reason.empty()) {
@@ -389,36 +387,12 @@ return_type Nova2sSystem::write(const rclcpp::Time &, const rclcpp::Duration &)
   if (faulted_) {return return_type::ERROR;}
   if (!active_ || config_.read_only) {return return_type::OK;}
   auto command = to_controller_deg(position_commands_rad_);
-  const ReadingMatch reading = match_reading(position_commands_rad_);
+  const ReadingMatch reading = reading_matcher_.classify(position_commands_rad_);
   std::lock_guard<std::mutex> lock(mutex_);
   latest_command_deg_ = command;
   latest_command_reading_ = reading;
   latest_command_at_ = Clock::now();
   return return_type::OK;
-}
-
-ReadingMatch Nova2sSystem::match_reading(const std::array<double, 6> & command_rad)
-{
-  // The controller copies the state into its command unchanged; 1e-9 rad only absorbs a
-  // conversion on the way, and is far below anything a trajectory lands on by chance.
-  auto same = [](const std::array<double, 6> & a, const std::array<double, 6> & b) {
-      for (std::size_t i = 0; i < 6; ++i) {
-        if (!(std::fabs(a[i] - b[i]) <= 1e-9)) {return false;}
-      }
-      return true;
-    };
-  if (reading_command_rad_ && same(command_rad, *reading_command_rad_)) {
-    return ReadingMatch::kHeld;
-  }
-  const std::size_t kept = std::min(recent_next_, kRecentReadings);
-  for (std::size_t i = 0; i < kept; ++i) {
-    if (same(command_rad, recent_states_rad_[i])) {
-      reading_command_rad_ = command_rad;
-      return ReadingMatch::kFirstCycle;
-    }
-  }
-  reading_command_rad_.reset();
-  return ReadingMatch::kNo;
 }
 
 std::string Nova2sSystem::fault() const
@@ -620,7 +594,7 @@ void Nova2sSystem::servo_loop()
     const auto & measured = sample->feedback.q_actual_deg;
     auto decision = decide_servo(
       command, measured, history_, sample->feedback.current_command_id, since_previous_s(),
-      limits, reading);
+      limits, reading, at_rest(sample->feedback, config_.at_rest_below_deg_s));
     if (decision.action == ServoAction::kResume) {
       // Stop() emptied the queue and the arm is at rest where it was seen: start from there.
       history_ = ServoHistory{};
@@ -628,7 +602,7 @@ void Nova2sSystem::servo_loop()
       previous_send = Clock::now() - period;
       decision = decide_servo(
         command, measured, history_, sample->feedback.current_command_id, since_previous_s(),
-        limits, reading);
+        limits, reading, at_rest(sample->feedback, config_.at_rest_below_deg_s));
       RCLCPP_INFO(logger_, "Resuming from the measured position");
     }
     if (decision.action == ServoAction::kHold || decision.action == ServoAction::kWaitForQueue) {
