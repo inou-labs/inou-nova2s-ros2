@@ -240,6 +240,10 @@ TEST(ServoPolicy, StopsHereWhenTheControllerHoldsAtAReadingHoweverSmallTheWayBac
   EXPECT_EQ(
     decide_servo({3.5, 0, 0, 0, 0, 0}, held, fresh, 0, 0.04, fast,
       ReadingMatch::kFirstCycle).action,
+    ServoAction::kHold);
+  // Once the command moves on from the reading, it is followed.
+  EXPECT_EQ(
+    decide_servo({3.5, 0, 0, 0, 0, 0}, held, fresh, 0, 0.04, fast, ReadingMatch::kNo).action,
     ServoAction::kSend);
 }
 

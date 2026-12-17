@@ -146,8 +146,9 @@ ServoDecision decide_servo(
 
   // A command that is a reading only this controller cycle may be a new goal starting from the
   // state, or the start of a hold (see above): one tick is waited to see which (servo_t_s
-  // carries the longer step).
-  if (history.any_sent && reading == ReadingMatch::kFirstCycle) {
+  // carries the longer step). Also before anything was sent: the first ServoJ is not aimed
+  // at a reading the controller may only have copied (Codex, on #6).
+  if (reading == ReadingMatch::kFirstCycle) {
     return {ServoAction::kHold, "the command is a reading the controller just took"};
   }
 
