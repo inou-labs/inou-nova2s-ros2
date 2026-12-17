@@ -33,7 +33,7 @@ double here_within_deg(const ServoLimits & limits)
 ServoDecision decide_servo(
   const std::array<double, 6> & asked_deg, const std::array<double, 6> & measured_deg,
   const ServoHistory & history, std::uint64_t current_command_id, double since_previous_s,
-  const ServoLimits & limits)
+  const ServoLimits & limits, ReadingMatch reading, bool arm_at_rest)
 {
   // Every check below is on what will be WRITTEN, not on what was asked.
   std::array<double, 6> command_deg;
@@ -82,7 +82,42 @@ ServoDecision decide_servo(
     if (largest_difference(command_deg, history.parked_command_deg) < limits.hold_epsilon_deg) {
       return {ServoAction::kHold, "parked"};
     }
+    // Another hold at a reading (a goal cancelled while the arm was being stopped), or a goal's
+    // first sample: wait for a command that moves on. Resuming here would forget what was sent
+    // and let a step back to that reading through (Codex, on #6).
+    if (reading != ReadingMatch::kNo) {
+      return {ServoAction::kHold, "parked; the command is a reading"};
+    }
     return {ServoAction::kResume, "the command left the parked one"};
+  }
+
+  // Nothing sent, and the controller holds where the arm was read: there is nothing to stop,
+  // and a hold is not a destination. The arm may be read elsewhere by now, and a step to the
+  // hold would move it to a point the controller only copied (Codex, on #6).
+  if (!history.any_sent && reading == ReadingMatch::kHeld) {
+    return {ServoAction::kHold, "the controller holds where the arm was read; nothing was sent"};
+  }
+
+  // ServoJ sent and not started. The one running is current_command_id; everything after it
+  // is queued. Before the first of ours starts, the controller still names whatever it ran last.
+  const std::uint64_t not_started = !history.any_sent ? 0 :
+    current_command_id < history.first_sent_id ?
+    history.last_sent_id - history.first_sent_id + 1 :
+    history.last_sent_id - current_command_id;
+
+  // The controller holds where the arm was read (a cancel or an abort) while the arm still
+  // moves or ServoJ are still queued. Whatever is queued, Stop() is what was meant, however
+  // small the way back and even when the hold is the last point sent: the step check below
+  // catches only a long way back, and with a high max_joint_velocity_deg_s it would let a slow
+  // cancel drive the arm on and then back (Codex, on #6). An arm at rest with nothing queued
+  // is not stopped (a trajectory may start with a pause at the state), and nothing is sent to
+  // it either: the queue may have run out past the hold before this tick looked, and a step
+  // to the hold would drive the arm back (Codex, on #6).
+  if (history.any_sent && reading == ReadingMatch::kHeld) {
+    if (!arm_at_rest || not_started > 0) {
+      return {ServoAction::kStopHere, "the controller holds where the arm was read"};
+    }
+    return {ServoAction::kHold, "the controller holds where the arm was read; the arm is at rest"};
   }
 
   double largest_step_deg = 0.0;
@@ -107,6 +142,14 @@ ServoDecision decide_servo(
         i + 1, command_deg[i], limits.min_deg[i], limits.max_deg[i]);
       return {ServoAction::kFault, why};
     }
+  }
+
+  // A command that is a reading only this controller cycle may be a new goal starting from the
+  // state, or the start of a hold (see above): one tick is waited to see which (servo_t_s
+  // carries the longer step). Also before anything was sent: the first ServoJ is not aimed
+  // at a reading the controller may only have copied (Codex, on #6).
+  if (reading == ReadingMatch::kFirstCycle) {
+    return {ServoAction::kHold, "the command is a reading the controller just took"};
   }
 
   // Before the first ServoJ nothing is queued, and the arm moves from where it IS (within
@@ -148,17 +191,46 @@ ServoDecision decide_servo(
   }
 
   if (history.any_sent) {
-    // The one running is current_command_id; everything after it is queued, not started.
-    // Before the first of ours starts, the controller still names whatever it ran last.
-    const std::uint64_t not_started = current_command_id < history.first_sent_id ?
-      history.last_sent_id - history.first_sent_id + 1 :
-      history.last_sent_id - current_command_id;
     if (not_started >= limits.max_queued) {
       return {ServoAction::kWaitForQueue,
         std::to_string(not_started) + " ServoJ sent and not started"};
     }
   }
   return {ServoAction::kSend, "", t_s, command_deg};
+}
+
+void ReadingMatcher::saw(const std::array<double, 6> & reading_rad)
+{
+  recent_[seen_ % kKept] = reading_rad;
+  ++seen_;
+}
+
+ReadingMatch ReadingMatcher::classify(const std::array<double, 6> & command_rad)
+{
+  // The controller copies the state into its command unchanged; 1e-9 rad only absorbs a
+  // conversion on the way, and is far below anything a trajectory lands on by chance.
+  auto same = [](const std::array<double, 6> & a, const std::array<double, 6> & b) {
+      for (std::size_t i = 0; i < 6; ++i) {
+        if (!(std::fabs(a[i] - b[i]) <= 1e-9)) {return false;}
+      }
+      return true;
+    };
+  if (matched_ && same(command_rad, *matched_)) {return ReadingMatch::kHeld;}
+  const std::size_t kept = seen_ < kKept ? seen_ : kKept;
+  for (std::size_t i = 0; i < kept; ++i) {
+    if (same(command_rad, recent_[i])) {
+      matched_ = command_rad;
+      return ReadingMatch::kFirstCycle;
+    }
+  }
+  matched_.reset();
+  return ReadingMatch::kNo;
+}
+
+void ReadingMatcher::reset()
+{
+  seen_ = 0;
+  matched_.reset();
 }
 
 }  // namespace nova2s_driver

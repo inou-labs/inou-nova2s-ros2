@@ -83,6 +83,7 @@ private:
   std::array<double, 6> position_states_rad_{};
   std::array<double, 6> velocity_states_rad_s_{};
   std::array<double, 6> position_commands_rad_{};
+  ReadingMatcher reading_matcher_;  // read() and write() only (the controller manager's thread)
 
   FeedbackReader feedback_;
   std::shared_ptr<SharedLink> link_;  // non-null from on_configure to on_cleanup, commanding only
@@ -103,6 +104,9 @@ private:
   // mutex_: two hardware components in one process must not share one (Codex, on #3).
   std::condition_variable wake_;
   std::array<double, 6> latest_command_deg_{};  // controller order, handed to the servo thread
+  ReadingMatch latest_command_reading_ = ReadingMatch::kNo;  // with it
+  bool hold_seen_ = false;  // a kHeld since the servo thread last looked
+  std::array<double, 6> hold_command_deg_{};  // the command it was, controller order
   std::chrono::steady_clock::time_point latest_command_at_{};  // when write() last ran
   std::string fault_;
   ServoHistory history_;  // servo thread only, once it runs

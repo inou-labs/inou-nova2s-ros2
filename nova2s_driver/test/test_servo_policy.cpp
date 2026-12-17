@@ -179,6 +179,111 @@ TEST(ServoPolicy, StopsHereWhenTheCommandGoesBackToWhereTheArmIs)
   EXPECT_NE(d.why.find("would move"), std::string::npos) << d.why;
 }
 
+TEST(ServoPolicy, StopsHereWhenTheControllerHoldsAtAReadingHoweverSmallTheWayBack)
+{
+  // The cancel above with the template's 68 deg/s: 1.4 deg back is within 2.72 deg per ServoJ,
+  // so the step check alone would send it and drive the arm on and then back (Codex, on #6).
+  ServoLimits fast = kLimits;
+  fast.max_joint_velocity_deg_s = 68.0;
+  ServoHistory h;
+  h.any_sent = true;
+  h.first_sent_id = 100;
+  h.last_sent_id = 110;
+  h.last_sent_deg = {4.4, 0, 0, 0, 0, 0};
+  const std::array<double, 6> measured{3.3, 0, 0, 0, 0, 0};
+  const std::array<double, 6> held{3.0, 0, 0, 0, 0, 0};
+  const bool moving = false;
+  EXPECT_EQ(
+    decide_servo(held, measured, h, 110, 0.04, fast, ReadingMatch::kHeld, moving).action,
+    ServoAction::kStopHere);
+  // A reading only this cycle may be a new goal starting from the state: wait a tick.
+  EXPECT_EQ(
+    decide_servo(held, measured, h, 110, 0.04, fast, ReadingMatch::kFirstCycle, moving).action,
+    ServoAction::kHold);
+  // Also a tiny way back, at 30 deg/s.
+  ServoHistory near = h;
+  near.last_sent_deg = {3.1, 0, 0, 0, 0, 0};
+  EXPECT_EQ(
+    decide_servo(held, measured, near, 110, 0.04, kLimits, ReadingMatch::kHeld, moving).action,
+    ServoAction::kStopHere);
+  // The hold is the last point sent, with ServoJ still queued (0 -> 1 -> 0 sent, the arm at 0):
+  // "unchanged" would let the queue drive the arm to 1 and back (Codex, on #6).
+  ServoHistory back = h;
+  back.last_sent_deg = {3.0, 0, 0, 0, 0, 0};
+  EXPECT_EQ(
+    decide_servo(held, held, back, 108, 0.04, fast, ReadingMatch::kHeld, true).action,
+    ServoAction::kStopHere);
+  // At rest with nothing queued: not a stop (a trajectory may begin with a pause at the state).
+  EXPECT_EQ(
+    decide_servo(held, held, back, 110, 0.04, fast, ReadingMatch::kHeld, true).action,
+    ServoAction::kHold);
+  // Nor is anything sent back to the hold: the queue ran out at 4.0 before this tick looked.
+  ServoHistory ran_out = back;
+  ran_out.last_sent_deg = {4.0, 0, 0, 0, 0, 0};
+  EXPECT_EQ(
+    decide_servo(held, {4.0, 0, 0, 0, 0, 0}, ran_out, 110, 0.04, fast, ReadingMatch::kHeld, true)
+    .action,
+    ServoAction::kHold);
+  // Nothing sent yet (activation, or a resume): the controller holds at the state, nothing is
+  // queued, there is nothing to stop.
+  ServoHistory fresh;
+  fresh.last_sent_deg = {3.0, 0, 0, 0, 0, 0};
+  EXPECT_EQ(
+    decide_servo(held, held, fresh, 0, 0.04, fast, ReadingMatch::kHeld, moving).action,
+    ServoAction::kHold);
+  // Nor is a hold a destination: the controller copied a reading of 3.05, the arm is read back
+  // at 3.0, and 0.05 deg is within a step, but nothing is sent there (Codex, on #6).
+  EXPECT_EQ(
+    decide_servo({3.05, 0, 0, 0, 0, 0}, {3.0, 0, 0, 0, 0, 0}, fresh, 0, 0.04, fast,
+      ReadingMatch::kHeld, true).action,
+    ServoAction::kHold);
+  EXPECT_EQ(
+    decide_servo({3.5, 0, 0, 0, 0, 0}, held, fresh, 0, 0.04, fast,
+      ReadingMatch::kFirstCycle).action,
+    ServoAction::kHold);
+  // Once the command moves on from the reading, it is followed.
+  EXPECT_EQ(
+    decide_servo({3.5, 0, 0, 0, 0, 0}, held, fresh, 0, 0.04, fast, ReadingMatch::kNo).action,
+    ServoAction::kSend);
+}
+
+TEST(ReadingMatcher, TellsAHoldFromANewGoalStartingAtTheState)
+{
+  ReadingMatcher m;
+  const std::array<double, 6> a{0.1, 0.2, 0.3, 0.4, 0.5, 0.6};
+  std::array<double, 6> b = a;
+  b[0] += 0.01;
+  std::array<double, 6> c = b;
+  c[0] += 0.01;
+  m.saw(a);
+  m.saw(b);
+  // A trajectory point is no reading.
+  std::array<double, 6> elsewhere = c;
+  elsewhere[0] += 0.003;
+  EXPECT_EQ(m.classify(elsewhere), ReadingMatch::kNo);
+  // A hold at the state of the cycle before (a cancel): first cycle, then held while it stays,
+  // even when newer readings came in meanwhile.
+  EXPECT_EQ(m.classify(a), ReadingMatch::kFirstCycle);
+  m.saw(c);
+  EXPECT_EQ(m.classify(a), ReadingMatch::kHeld);
+  EXPECT_EQ(m.classify(a), ReadingMatch::kHeld);
+  // A new goal: the state for one cycle, then on.
+  EXPECT_EQ(m.classify(c), ReadingMatch::kFirstCycle);
+  EXPECT_EQ(m.classify(elsewhere), ReadingMatch::kNo);
+  EXPECT_EQ(m.classify(elsewhere), ReadingMatch::kNo);
+  // Within 1e-9 rad only.
+  std::array<double, 6> almost = b;
+  almost[3] += 1e-10;
+  EXPECT_EQ(m.classify(almost), ReadingMatch::kFirstCycle);
+  almost[3] += 1e-8;
+  EXPECT_EQ(m.classify(almost), ReadingMatch::kNo);
+  // Readings fall out after eight cycles.
+  for (int i = 0; i < 8; ++i) {m.saw(c);}
+  EXPECT_EQ(m.classify(a), ReadingMatch::kNo);
+  m.reset();
+  EXPECT_EQ(m.classify(c), ReadingMatch::kNo);
+}
+
 TEST(ServoPolicy, SendsNothingWhileParkedAndResumesWhenTheCommandLeaves)
 {
   ServoHistory h;
@@ -190,6 +295,15 @@ TEST(ServoPolicy, SendsNothingWhileParkedAndResumesWhenTheCommandLeaves)
     decide_servo({3.0, 0, 0, 0, 0, 0}, measured, h, 0, 0.04, kLimits).action, ServoAction::kHold);
   EXPECT_EQ(
     decide_servo({3.41, 0, 0, 0, 0, 0}, measured, h, 0, 0.04, kLimits).action, ServoAction::kResume);
+  // Not when the new command is itself a reading: another hold (a goal cancelled while the arm
+  // was being stopped) or a goal's first sample. It waits for a command that moves on.
+  EXPECT_EQ(
+    decide_servo({3.35, 0, 0, 0, 0, 0}, measured, h, 0, 0.04, kLimits, ReadingMatch::kHeld).action,
+    ServoAction::kHold);
+  EXPECT_EQ(
+    decide_servo({3.4, 0, 0, 0, 0, 0}, measured, h, 0, 0.04, kLimits, ReadingMatch::kFirstCycle)
+    .action,
+    ServoAction::kHold);
 }
 
 TEST(ServoPolicy, FaultsWhenTheControllerRunsSomethingItWasNotSentByThisDriver)
