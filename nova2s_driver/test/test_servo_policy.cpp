@@ -285,6 +285,15 @@ TEST(ServoPolicy, SendsNothingWhileParkedAndResumesWhenTheCommandLeaves)
     decide_servo({3.0, 0, 0, 0, 0, 0}, measured, h, 0, 0.04, kLimits).action, ServoAction::kHold);
   EXPECT_EQ(
     decide_servo({3.41, 0, 0, 0, 0, 0}, measured, h, 0, 0.04, kLimits).action, ServoAction::kResume);
+  // Not when the new command is itself a reading: another hold (a goal cancelled while the arm
+  // was being stopped) or a goal's first sample. It waits for a command that moves on.
+  EXPECT_EQ(
+    decide_servo({3.35, 0, 0, 0, 0, 0}, measured, h, 0, 0.04, kLimits, ReadingMatch::kHeld).action,
+    ServoAction::kHold);
+  EXPECT_EQ(
+    decide_servo({3.4, 0, 0, 0, 0, 0}, measured, h, 0, 0.04, kLimits, ReadingMatch::kFirstCycle)
+    .action,
+    ServoAction::kHold);
 }
 
 TEST(ServoPolicy, FaultsWhenTheControllerRunsSomethingItWasNotSentByThisDriver)

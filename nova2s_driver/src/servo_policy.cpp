@@ -82,6 +82,12 @@ ServoDecision decide_servo(
     if (largest_difference(command_deg, history.parked_command_deg) < limits.hold_epsilon_deg) {
       return {ServoAction::kHold, "parked"};
     }
+    // Another hold at a reading (a goal cancelled while the arm was being stopped), or a goal's
+    // first sample: wait for a command that moves on. Resuming here would forget what was sent
+    // and let a step back to that reading through (Codex, on #6).
+    if (reading != ReadingMatch::kNo) {
+      return {ServoAction::kHold, "parked; the command is a reading"};
+    }
     return {ServoAction::kResume, "the command left the parked one"};
   }
 

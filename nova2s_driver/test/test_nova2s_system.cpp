@@ -292,9 +292,37 @@ TEST_F(Nova2sSystemTest, ACancelHoldingJustBehindStopsTheArmInsteadOfDrivingItBa
   const double held_deg = state_of("joint1/position") * 180.0 / kPi;
   const auto servoj = fake.count("ServoJ");
   ASSERT_EQ(run(300ms, [&](double) {return held_deg;}), return_type::OK) << hw->fault();
-  EXPECT_EQ(fake.count("Stop"), 1u);
+  // Stopped, or (when the queue had run out by the time the servo thread looked) left at rest
+  // where it ended: never driven back.
+  EXPECT_LE(fake.count("Stop"), 1u);
   EXPECT_LE(fake.count("ServoJ"), servoj + 1) << "the arm was driven back to the held command";
   EXPECT_GT(fake.q_deg()[0], held_deg);
+}
+
+TEST_F(Nova2sSystemTest, AShortHoldIsStoppedEvenWhenTheNextGoalMovesOnBeforeTheServoLooks)
+{
+  // A cancel, then at once the next goal: the hold lasts two controller cycles (16 ms), less
+  // than one servo period. It still stops what was queued (Codex, on #6). The feedback is 40 ms
+  // old, so the arm still reads as moving when the servo thread looks.
+  fake.knobs.feedback_lag_ms = 40;
+  ASSERT_EQ(init_commanding(), CallbackReturn::SUCCESS);
+  ASSERT_TRUE(activate());
+  ASSERT_EQ(run(200ms, ramp), return_type::OK) << hw->fault();
+  const double held_deg = state_of("joint1/position") * 180.0 / kPi;
+  ASSERT_EQ(run(16ms, [&](double) {return held_deg;}), return_type::OK) << hw->fault();
+  // The next goal starts from the state, as the controller's does.
+  double from_s = -1.0;
+  double from_deg = 0.0;
+  ASSERT_EQ(
+    run(600ms, [&](double t) {
+      if (from_s < 0.0) {
+        from_s = t;
+        from_deg = state_of("joint1/position") * 180.0 / kPi;
+      }
+      return from_deg + 5.0 * (t - from_s);
+    }), return_type::OK) << hw->fault();
+  EXPECT_EQ(fake.count("Stop"), 1u);
+  EXPECT_GT(fake.q_deg()[0], from_deg + 1.0);
 }
 
 TEST_F(Nova2sSystemTest, ANewGoalStartingFromTheStateIsFollowedWithoutAStop)
