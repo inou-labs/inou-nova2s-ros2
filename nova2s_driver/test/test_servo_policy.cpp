@@ -231,6 +231,12 @@ TEST(ServoPolicy, StopsHereWhenTheControllerHoldsAtAReadingHoweverSmallTheWayBac
   EXPECT_EQ(
     decide_servo(held, held, fresh, 0, 0.04, fast, ReadingMatch::kHeld, moving).action,
     ServoAction::kHold);
+  // Nor is a hold a destination: the controller copied a reading of 3.05, the arm is read back
+  // at 3.0, and 0.05 deg is within a step, but nothing is sent there (Codex, on #6).
+  EXPECT_EQ(
+    decide_servo({3.05, 0, 0, 0, 0, 0}, {3.0, 0, 0, 0, 0, 0}, fresh, 0, 0.04, fast,
+      ReadingMatch::kHeld, true).action,
+    ServoAction::kHold);
   EXPECT_EQ(
     decide_servo({3.5, 0, 0, 0, 0, 0}, held, fresh, 0, 0.04, fast,
       ReadingMatch::kFirstCycle).action,

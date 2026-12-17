@@ -91,6 +91,13 @@ ServoDecision decide_servo(
     return {ServoAction::kResume, "the command left the parked one"};
   }
 
+  // Nothing sent, and the controller holds where the arm was read: there is nothing to stop,
+  // and a hold is not a destination. The arm may be read elsewhere by now, and a step to the
+  // hold would move it to a point the controller only copied (Codex, on #6).
+  if (!history.any_sent && reading == ReadingMatch::kHeld) {
+    return {ServoAction::kHold, "the controller holds where the arm was read; nothing was sent"};
+  }
+
   // ServoJ sent and not started. The one running is current_command_id; everything after it
   // is queued. Before the first of ours starts, the controller still names whatever it ran last.
   const std::uint64_t not_started = !history.any_sent ? 0 :
