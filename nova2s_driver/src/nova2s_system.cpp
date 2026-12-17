@@ -573,11 +573,14 @@ void Nova2sSystem::servo_loop()
       std::lock_guard<std::mutex> lock(mutex_);
       command = latest_command_deg_;
       reading = latest_command_reading_;
-      if (hold_seen_) {
+      // The latched hold is only for stopping what was sent. With nothing sent there is
+      // nothing to stop, and sending a hold the controller has since moved on from would
+      // drive the arm to a superseded point (Codex, on #6): the newest command is judged.
+      if (hold_seen_ && history_.any_sent) {
         command = hold_command_deg_;
         reading = ReadingMatch::kHeld;
-        hold_seen_ = false;
       }
+      hold_seen_ = false;
       command_at = latest_command_at_;
     }
     // The controller manager calls write() every cycle. A command older than stale_after_ms
