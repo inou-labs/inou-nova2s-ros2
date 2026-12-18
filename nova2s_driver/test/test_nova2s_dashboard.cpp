@@ -137,10 +137,24 @@ protected:
     return {RequestResult::kNone, NAN, NAN};
   }
 
+  // Asked again after a BUSY refusal (the worker may be reading the alarm numbers itself), as a
+  // caller would; a test of BUSY itself uses send().
   Answer ask(RequestKind kind, int terminal = 0, double value = 0.0)
   {
-    send(kind, terminal, value);
-    return wait_for(seq);
+    const auto until = std::chrono::steady_clock::now() + 3s;
+    while (true) {
+      send(kind, terminal, value);
+      while (state_of("request_done") != seq && state_of("request_busy") != seq &&
+        std::chrono::steady_clock::now() < until)
+      {
+        std::this_thread::sleep_for(2ms);
+        cycle();
+      }
+      if (state_of("request_busy") != seq || std::chrono::steady_clock::now() >= until) {
+        return wait_for(seq);
+      }
+      std::this_thread::sleep_for(5ms);
+    }
   }
 
   std::unique_ptr<Nova2sSystem> make_arm(const ParamMap & changed = {})
@@ -914,6 +928,71 @@ TEST_F(DashboardTest, ACancelWhileLateRepliesAreSkippedIsSeenBeforeTheServoJ)
   ASSERT_EQ(arm->on_deactivate(state), CallbackReturn::SUCCESS);
 }
 
+TEST_F(DashboardTest, AStepIsNotSentWhenANewerPacketHasComeAndIsJudgedAgainFromIt)
+{
+  // The step to 0.5 is judged from a packet; while the port is taken and a late reply skipped,
+  // a newer packet shows the arm moved by something else. The step must not go out; judged
+  // again from the newest packet, the arm faults (Codex, on #8, round 4).
+  ASSERT_TRUE(bring_up());
+  arm = make_arm();
+  ASSERT_EQ(arm->on_configure(state), CallbackReturn::SUCCESS);
+  auto target_deg = std::make_shared<std::atomic<double>>(0.0);
+  auto armed = std::make_shared<std::atomic<bool>>(false);
+  FakeNova2s * controller = &fake;
+  arm->set_after_skip_for_test([armed, controller] {
+      if (!armed->exchange(false)) {return;}
+      controller->set_q_deg({3.0, 0, 0, 0, 0, 0});  // moved at the pendant, say
+      std::this_thread::sleep_for(30ms);             // packets showing it come meanwhile
+    });
+  ASSERT_EQ(arm->on_activate(state), CallbackReturn::SUCCESS);
+  run_arm([target_deg](double) {return target_deg->load();});
+  std::this_thread::sleep_for(150ms);
+  fake.knobs.io_reply_delay_ms = 80;  // later than the arm's reply_timeout_ms (40)
+  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kNoAnswer);
+  fake.knobs.io_reply_delay_ms = 0;
+  std::this_thread::sleep_for(150ms);  // the late reply has come; the port is still out of step
+  *armed = true;
+  *target_deg = 0.5;
+  ASSERT_TRUE(wait_until([&] {return !armed->load();}, 1000ms));
+  ASSERT_TRUE(wait_until([&] {return arm_error.load();}, 1000ms));
+  EXPECT_EQ(fake.count("ServoJ"), 0u);
+  EXPECT_NE(arm->fault().find("something else moved it"), std::string::npos) << arm->fault();
+  stop_arm_loop();
+  (void)arm->on_error(state);
+}
+
+TEST_F(DashboardTest, AReadIsJudgedOnTheNewestPacketNotTheOneTakenBefore)
+{
+  // The packet taken before the port showed the arm at rest; while a late reply is skipped the
+  // arm starts moving at the pendant, and a newer packet shows it. Not lent (Codex, on #8,
+  // round 4).
+  auto armed = std::make_shared<std::atomic<bool>>(false);
+  FakeNova2s * controller = &fake;
+  dashboard->set_after_skip_for_test([armed, controller] {
+      if (!armed->exchange(false)) {return;}
+      controller->move_by_itself({20.0, 0, 0, 0, 0, 0}, 2.0);
+      // Packets come every 8 ms: one showing the motion comes meanwhile, and the old one is
+      // still within stale_after_ms (50).
+      std::this_thread::sleep_for(15ms);
+    });
+  ASSERT_TRUE(bring_up());
+  arm = make_arm();
+  ASSERT_EQ(arm->on_configure(state), CallbackReturn::SUCCESS);
+  ASSERT_EQ(arm->on_activate(state), CallbackReturn::SUCCESS);
+  run_arm([](double) {return 0.0;});
+  std::this_thread::sleep_for(150ms);
+  fake.knobs.io_reply_delay_ms = 80;
+  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kNoAnswer);
+  fake.knobs.io_reply_delay_ms = 0;
+  std::this_thread::sleep_for(150ms);
+  const auto di_before = fake.count("DI");
+  *armed = true;
+  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kArmServoing);
+  EXPECT_EQ(fake.count("DI"), di_before);
+  stop_arm_loop();
+  (void)arm->on_error(state);
+}
+
 TEST_F(DashboardTest, AReadIsJudgedAgainAfterLateRepliesAreSkipped)
 {
   // The feedback goes stale while the dashboard skips a late reply before a lent read: the
@@ -1109,6 +1188,60 @@ TEST_F(DashboardTest, RequestsThatKeepComingDoNotKeepTheAlarmNumbersFromBeingRea
   }
   EXPECT_TRUE(known);
   EXPECT_EQ(alarm_ids_said(), (std::vector<double>{22}));
+}
+
+TEST_F(DashboardTest, NumbersAreKeptOnlyIfAPacketAfterTheReplyShowsTheSameAlarm)
+{
+  // Alarm A clears while GetErrorID() is on its way, with 30004 late to show it; the reply is
+  // the next alarm's. Not said as A's, not even for the moment before 30004 catches up (Codex,
+  // on #8, round 4).
+  fake.set_alarm_ids({22});
+  fake.raise_alarm();
+  fake.set_error_id_reply("[[7],[],[],[],[],[],[]]");  // what the controller says by then
+  fake.knobs.error_id_reply_delay_ms = 20;
+  ASSERT_TRUE(bring_up());
+  const auto until = std::chrono::steady_clock::now() + 2s;
+  while (fake.count("GetErrorID") == 0 && std::chrono::steady_clock::now() < until) {
+    std::this_thread::sleep_for(1ms);
+  }
+  ASSERT_EQ(fake.count("GetErrorID"), 1u);
+  fake.knobs.feedback_paused = true;  // 30004 late: the last packet still shows A
+  bool said = false;
+  const auto asked_at = std::chrono::steady_clock::now();
+  while (std::chrono::steady_clock::now() - asked_at < 40ms) {
+    cycle();
+    said = said || state_of("alarm_ids_known") == 1.0;
+    std::this_thread::sleep_for(1ms);
+  }
+  fake.clear_alarm();
+  fake.knobs.feedback_paused = false;  // and then shows the alarm gone
+  while (std::chrono::steady_clock::now() - asked_at < 300ms) {
+    cycle();
+    said = said || state_of("alarm_ids_known") == 1.0;
+    std::this_thread::sleep_for(1ms);
+  }
+  EXPECT_FALSE(said);
+}
+
+TEST_F(DashboardTest, ARequestWhileTheWorkersGetErrorIdIsOutIsRefusedNotQueued)
+{
+  // The worker's own GetErrorID() is never answered; a set_output asked meanwhile is refused
+  // BUSY and never sent later, after its caller stopped waiting (Codex, on #8, round 4).
+  fake.raise_alarm();
+  fake.knobs.swallow_error_id = true;
+  ASSERT_TRUE(bring_up());
+  const auto until = std::chrono::steady_clock::now() + 2s;
+  while (fake.count("GetErrorID") == 0 && std::chrono::steady_clock::now() < until) {
+    std::this_thread::sleep_for(1ms);
+  }
+  ASSERT_EQ(fake.count("GetErrorID"), 1u);
+  send(RequestKind::kSetOutput, 1, 1.0);
+  cycle();  // read() says what the write() before it refused
+  EXPECT_EQ(state_of("request_busy"), seq);
+  std::this_thread::sleep_for(500ms);  // past the GetErrorID() reply_timeout_ms (200)
+  for (int i = 0; i < 5; ++i) {cycle(); std::this_thread::sleep_for(8ms);}
+  EXPECT_EQ(fake.count("DOInstant"), 0u);
+  EXPECT_NE(state_of("request_done"), seq);
 }
 
 TEST_F(DashboardTest, DeactivatingWaitsForTheWorkersOwnRead)

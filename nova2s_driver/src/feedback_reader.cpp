@@ -215,8 +215,7 @@ void FeedbackReader::run()
       std::lock_guard<std::mutex> lock(mutex_);
       // Stamped when its read returned, not now: a pause between that and here makes it older,
       // never newer (Codex, on #2 and #3 together, round 6).
-      latest_ = FeedbackSample{*newest, newest_at, newest_generation};
-      ++packets_;
+      latest_ = FeedbackSample{*newest, newest_at, newest_generation, ++packets_};
     }
   }
 }

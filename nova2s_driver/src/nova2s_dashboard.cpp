@@ -330,9 +330,11 @@ return_type Nova2sDashboard::write(const rclcpp::Time &, const rclcpp::Duration 
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!accepting_) {return return_type::OK;}
-    if (busy_ || pending_) {
+    if (busy_ || pending_ || reading_ids_) {
       // Not queued: a request that waits behind another would run on a state nobody judged.
-      // Said apart from the results, so the one that runs is not hidden (Codex, on #2).
+      // Said apart from the results, so the one that runs is not hidden (Codex, on #2). Behind
+      // the worker's own GetErrorID() too: its reply may never come, and the request would run
+      // after whoever asked for it has stopped waiting (Codex, on #8, round 4).
       busy_seq_ = seq;
       return return_type::OK;
     }
@@ -464,10 +466,17 @@ std::optional<int> Nova2sDashboard::lend_for_read(
   if (!link_->link.connected() || link_->link.poisoned()) {
     return refuse("the command port is not in step");
   }
-  if (!sample || !still_fresh(*sample)) {return refuse("no fresh feedback");}
+  // Judged on the newest packet, not the one taken before the port was: one that came since
+  // (the arm moved at the pendant, say) is what the arm is now (Codex, on #8, round 4). It came
+  // no earlier than that one, so after the request too.
+  if (!sample) {return refuse("no fresh feedback");}
+  const auto newest = feedback_.latest();
+  if (!newest || newest->seq < sample->seq || !still_fresh(*newest)) {
+    return refuse("no fresh feedback");
+  }
   const auto & servo = link_->servo;
   std::string judged = why_not_lent(
-    servo, link_->servo_faulted, link_->servo_stopping, *sample, config_.at_rest_below_deg_s);
+    servo, link_->servo_faulted, link_->servo_stopping, *newest, config_.at_rest_below_deg_s);
   if (!judged.empty()) {return refuse(judged);}
   // Bounded by the servo thread's own reply timeout: the longest it may wait for the port.
   return std::max(1, std::min(config_.reply_timeout_ms, servo.reply_timeout_ms));
@@ -524,7 +533,24 @@ void Nova2sDashboard::look_for_alarm_ids()
       return;
     }
   }
-  keep_alarm_ids(key, read_error_ids(timeout_ms));
+  auto ids = read_error_ids(timeout_ms);
+  lock.unlock();  // the port is not held while the numbers are checked against 30004
+  keep_alarm_ids(key, still_the_same_alarm(key, std::move(ids)));
+}
+
+std::optional<std::vector<std::int32_t>> Nova2sDashboard::still_the_same_alarm(
+  AlarmKey key, std::optional<std::vector<std::int32_t>> ids)
+{
+  // The alarm may have cleared, and another begun, while GetErrorID() was on its way, with
+  // 30004 not yet showing it: the numbers are kept only if a packet that came after the reply
+  // still shows the alarm they were asked for (FeedbackReader counts every packet). None within
+  // stale_after_ms: not known (Codex, on #8, round 4).
+  if (!ids) {return std::nullopt;}
+  auto after = feedback_.wait_newer(Clock::now(), config_.stale_after_ms);
+  if (!after || !in_alarm(after->feedback)) {return std::nullopt;}
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!(alarm_key(*after) == key)) {return std::nullopt;}
+  return ids;
 }
 
 void Nova2sDashboard::read_back_alarm_ids()
@@ -538,7 +564,7 @@ void Nova2sDashboard::read_back_alarm_ids()
     std::lock_guard<std::mutex> lock(mutex_);
     key = alarm_key(*s);
   }
-  keep_alarm_ids(key, read_error_ids(config_.reply_timeout_ms));
+  keep_alarm_ids(key, still_the_same_alarm(key, read_error_ids(config_.reply_timeout_ms)));
 }
 
 Nova2sDashboard::Outcome Nova2sDashboard::run(const Request & request)

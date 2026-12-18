@@ -196,6 +196,7 @@ void FakeNova2s::serve_dashboard(int fd)
       if (sentence.rfind("ServoJ(", 0) == 0) {delay_ms = knobs.servoj_reply_delay_ms;}
       if (sentence == "Stop()") {delay_ms = knobs.stop_reply_delay_ms;}
       if (sentence == "ClearError()") {delay_ms = knobs.clear_reply_delay_ms;}
+      if (sentence == "GetErrorID()") {delay_ms = knobs.error_id_reply_delay_ms;}
       if (sentence.rfind("DI(", 0) == 0 || sentence.rfind("GetDO(", 0) == 0) {
         delay_ms = knobs.io_reply_delay_ms;
       }

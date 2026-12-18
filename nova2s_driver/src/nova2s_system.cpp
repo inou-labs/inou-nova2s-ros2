@@ -47,7 +47,7 @@ DashboardLink::Result Nova2sSystem::call(const std::string & command, int timeou
 }
 
 std::optional<DashboardLink::Result> Nova2sSystem::call_servoj(
-  const std::string & sentence, std::uint64_t command_seq)
+  const std::string & sentence, std::uint64_t command_seq, std::uint64_t packet_seq)
 {
   if (!link_) {return DashboardLink::Result{};}
   if (before_servoj_for_test_) {before_servoj_for_test_();}
@@ -67,14 +67,17 @@ std::optional<DashboardLink::Result> Nova2sSystem::call_servoj(
     link_->link.skip_late_replies();
     if (after_skip_for_test_) {after_skip_for_test_();}
   }
-  // Judged again, right before it goes out: the arm may have faulted, been asked to stop, or lost
-  // its feedback or its commands, and the very command the step was judged on must still be the
-  // newest (a cancel or a new goal written since is judged anew; Codex, on #8, rounds 1 to 3).
-  // write() may still hand over a newer command after this, as it may right after any send: the
-  // next tick judges it as ever.
+  // Right before it goes out, the step must still stand on what it was judged from: the very
+  // packet and the very command (Codex, on #8, rounds 1 to 4). A newer packet (the arm seen
+  // somewhere else, another CurrentCommandId) or a newer command (a cancel, a new goal) and the
+  // step is not sent: the servo loop judges it all again at once (decide_servo included) from
+  // the newest. Then the arm's own state: faulted, asked to stop, the packet grown old.
+  // write() may still hand over a newer command, or a packet come, after this, as either may
+  // right after any send: the next tick judges it as ever.
   if (faulted_ || !servo_running_) {return std::nullopt;}
   const auto sample = feedback_.latest();
-  if (!sample || !judge_feedback(*sample, true).empty()) {return std::nullopt;}
+  if (!sample || sample->seq != packet_seq) {return std::nullopt;}
+  if (!judge_feedback(*sample, true).empty()) {return std::nullopt;}
   {
     std::lock_guard<std::mutex> command_lock(mutex_);
     if (command_seq_ != command_seq) {return std::nullopt;}
@@ -733,7 +736,7 @@ void Nova2sSystem::servo_loop()
       command, decision.t_s, config_.servo_aheadtime, config_.servo_gain);
     const auto previous = previous_send;
     previous_send = Clock::now();
-    auto sent = call_servoj(sentence, command_seq);
+    auto sent = call_servoj(sentence, command_seq, sample->seq);
     if (!sent) {
       // Not sent: judged again at once, from the newest command and packet (a fault or a stop
       // asked for meanwhile is handled at the top of the loop).

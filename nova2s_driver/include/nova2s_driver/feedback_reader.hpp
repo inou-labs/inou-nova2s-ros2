@@ -26,6 +26,9 @@ struct FeedbackSample
   std::chrono::steady_clock::time_point received_at;
   // FeedbackReader::alarm_generation() as of this packet.
   std::uint64_t alarm_generation = 0;
+  // Which latest() this is: one more for every packet that became latest() (packets()). Two
+  // samples with the same number are the same packet.
+  std::uint64_t seq = 0;
 };
 
 class FeedbackReader

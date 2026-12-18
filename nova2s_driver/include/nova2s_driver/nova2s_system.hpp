@@ -85,8 +85,10 @@ private:
   // free at once (a read held it) or, judged again with it held, the arm has faulted, is being
   // ended, or its feedback or commands are stale: the caller decides again.
   // `command_seq`: command_seq_ when the step was judged; a newer one is not sent.
+  // `packet_seq`: the 30004 packet (FeedbackSample::seq) the step was judged from; if a newer
+  // one has come by the time the port is held, the step is not sent and is judged anew from it.
   std::optional<DashboardLink::Result> call_servoj(
-    const std::string & sentence, std::uint64_t command_seq);
+    const std::string & sentence, std::uint64_t command_seq, std::uint64_t packet_seq);
   // The arm no longer owns the port: lets the dashboard use it again.
   void done_servoing();
   // Lets go of the shared link; closes the connection when `close` (after an error, or when it

@@ -196,6 +196,9 @@ private:
   };
   AlarmKey alarm_key(const FeedbackSample & sample) const;
   void keep_alarm_ids(AlarmKey key, std::optional<std::vector<std::int32_t>> ids);
+  // `ids` if a packet that came after the reply still shows the alarm `key`; else nullopt.
+  std::optional<std::vector<std::int32_t>> still_the_same_alarm(
+    AlarmKey key, std::optional<std::vector<std::int32_t>> ids);
   bool at_rest(const Feedback & f) const;
   std::optional<FeedbackSample> fresh_sample() const;
   bool still_fresh(const FeedbackSample & sample) const;

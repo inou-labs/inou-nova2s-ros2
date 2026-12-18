@@ -204,6 +204,8 @@ struct JunkServer
     port = ntohs(a.sin_port);
     thread = std::thread([this] {
         int c = ::accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
+        if (c < 0) {return;}  // end() shut the listening socket
+        client_fd = c;
         char sentence[64];
         (void)::recv(c, sentence, sizeof(sentence), 0);
         while (!go && on) {std::this_thread::sleep_for(std::chrono::milliseconds(1));}
@@ -216,11 +218,26 @@ struct JunkServer
       });
   }
   // The client's side is closed first (the caller's), so a blocked send ends.
+  // A blocked accept() or recv() ends too: both sockets are shut first.
   void end()
   {
+    // Shut before `on` is cleared: the thread closes its socket only after that.
+    ::shutdown(listen_fd, SHUT_RDWR);
+    const int c = client_fd.load();
+    if (c >= 0) {::shutdown(c, SHUT_RDWR);}
     on = false;
     if (thread.joinable()) {thread.join();}
     ::close(listen_fd);
+  }
+  // Waits, at most `within`, until this many bytes are sent.
+  bool sent_at_least(std::size_t bytes, std::chrono::milliseconds within) const
+  {
+    const auto until = std::chrono::steady_clock::now() + within;
+    while (sent_bytes < bytes) {
+      if (std::chrono::steady_clock::now() >= until) {return false;}
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
   }
   ~JunkServer() {if (thread.joinable()) {end();}}
 
@@ -228,6 +245,7 @@ struct JunkServer
   std::uint16_t port = 0;
   std::atomic<bool> on{true};
   std::atomic<bool> go{false};
+  std::atomic<int> client_fd{-1};
   std::atomic<std::size_t> sent_bytes{0};
   std::thread thread;
 };
@@ -245,9 +263,7 @@ TEST(DashboardLink, SkippingLateRepliesIsBoundedAgainstAControllerThatKeepsSendi
   EXPECT_EQ(link.call("DI(1)", 20).outcome, DashboardLink::Outcome::kTimedOut);
   ASSERT_TRUE(link.poisoned());
   server.go = true;
-  while (server.sent_bytes < 16 * DashboardLink::kSkipLateRepliesBytes) {
-    std::this_thread::sleep_for(1ms);
-  }
+  ASSERT_TRUE(server.sent_at_least(16 * DashboardLink::kSkipLateRepliesBytes, 5s));
   auto skipping = std::async(std::launch::async, [&link] {return link.skip_late_replies();});
   const bool let_go = skipping.wait_for(30ms) == std::future_status::ready;
   server.on = false;
@@ -272,9 +288,7 @@ TEST(DashboardLink, WhatPilesUpAcrossSkipsIsBoundedAndLeavesTheLinkOutOfStep)
   ASSERT_TRUE(link.connect("127.0.0.1", server.port, 1000, &why)) << why;
   EXPECT_EQ(link.call("DI(1)", 20).outcome, DashboardLink::Outcome::kTimedOut);
   server.go = true;
-  while (server.sent_bytes < 64 * DashboardLink::kSkipLateRepliesBytes) {
-    std::this_thread::sleep_for(1ms);
-  }
+  ASSERT_TRUE(server.sent_at_least(64 * DashboardLink::kSkipLateRepliesBytes, 5s));
   std::size_t most = 0;
   for (int i = 0; i < 40; ++i) {
     link.skip_late_replies();

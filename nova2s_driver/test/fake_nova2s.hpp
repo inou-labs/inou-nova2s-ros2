@@ -50,6 +50,7 @@ public:
     std::atomic<int> clear_motion_ms{1000};       // how long the motion clear_starts_motion runs
     std::atomic<int> io_reply_delay_ms{0};        // DI() / GetDO() answered this late
     std::atomic<bool> swallow_error_id{false};    // never answer GetErrorID()
+    std::atomic<int> error_id_reply_delay_ms{0};  // GetErrorID() answered this late
     std::atomic<int> corrupt_packets{0};          // send this many packets with a broken structure check
   };
 
