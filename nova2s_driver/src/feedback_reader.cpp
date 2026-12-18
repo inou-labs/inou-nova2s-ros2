@@ -21,6 +21,7 @@ bool FeedbackReader::start(
     std::lock_guard<std::mutex> lock(mutex_);
     latest_.reset();
     problem_.clear();
+    alarm_seen_ = false;  // nothing is known of the alarm before this connection
   }
   if (!socket_.connect(host, port, connect_timeout_ms, why)) {return false;}
   connected_ = true;
@@ -53,6 +54,12 @@ std::optional<FeedbackSample> FeedbackReader::wait_newer(
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
   return std::nullopt;
+}
+
+std::uint64_t FeedbackReader::alarm_generation() const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  return alarm_generation_;
 }
 
 std::string FeedbackReader::last_problem() const
@@ -105,20 +112,32 @@ void FeedbackReader::run()
     // returned: a backlog read after a stall keeps its gap (Codex, on #2, round 10).
     std::optional<Feedback> newest;
     std::chrono::steady_clock::time_point newest_at{};  // when the read that completed it returned
+    std::uint64_t newest_generation = 0;
     std::string why;
     std::size_t just_read = 0;
     auto consume = [&](std::chrono::steady_clock::time_point arrived) {
         if (buffer.size() == just_read) {partial_since = arrived;}
         while (true) {
           auto start = find_feedback(buffer.data(), buffer.size());
+          // Bytes thrown away are a packet not read: whatever it said of the alarm is unknown,
+          // so the next alarm is a new one (Codex, on #8, round 2).
+          // A new generation at once, not only at the next alarm: whatever was read for the
+          // alarm before is no longer said for it (Codex, on #8, round 5).
+          auto discarded = [&] {
+              std::lock_guard<std::mutex> lock(mutex_);
+              alarm_seen_ = false;
+              ++alarm_generation_;
+            };
           if (start < 0) {
             // Keep a tail that may be the beginning of a packet.
             if (buffer.size() > kFeedbackBytes) {
               buffer.erase(
                 buffer.begin(), buffer.end() - static_cast<std::ptrdiff_t>(kFeedbackBytes));
+              discarded();
             }
             return;
           }
+          if (start > 0) {discarded();}
           auto decoded = decode_feedback(buffer.data() + start, buffer.size() - start, &why);
           buffer.erase(
             buffer.begin(), buffer.begin() + start + static_cast<std::ptrdiff_t>(kFeedbackBytes));
@@ -130,11 +149,24 @@ void FeedbackReader::run()
           std::lock_guard<std::mutex> lock(mutex_);
           if (!decoded) {
             problem_ = why;
+            alarm_seen_ = false;  // a packet whose alarm is unknown ends what is known
+            ++alarm_generation_;
             continue;
+          }
+          {
+            // Every packet, the old included: an alarm that comes after a packet without one,
+            // or after a silence, is a new one (Codex, on #8).
+            const bool alarming = decoded->error_status != 0 ||
+              decoded->robot_mode == static_cast<std::uint64_t>(RobotMode::kError);
+            const bool after_silence = arrived - alarm_seen_at_ > held_up_after_;
+            if (alarming && (!alarm_seen_ || after_silence)) {++alarm_generation_;}
+            alarm_seen_ = alarming;
+            alarm_seen_at_ = arrived;
           }
           if (!spread_out) {
             newest = decoded;
             newest_at = arrived;
+            newest_generation = alarm_generation_;
           }
           // Content, count, time and gap together, and only packets read within the window.
           // Read before the mark (and handled after it, this thread having paused) is no part
@@ -187,8 +219,7 @@ void FeedbackReader::run()
       std::lock_guard<std::mutex> lock(mutex_);
       // Stamped when its read returned, not now: a pause between that and here makes it older,
       // never newer (Codex, on #2 and #3 together, round 6).
-      latest_ = FeedbackSample{*newest, newest_at};
-      ++packets_;
+      latest_ = FeedbackSample{*newest, newest_at, newest_generation, ++packets_};
     }
   }
 }

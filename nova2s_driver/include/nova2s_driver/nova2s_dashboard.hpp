@@ -24,22 +24,34 @@
 //   state    robot_mode, enable_status, running_status, error_status, collision_state,
 //            safety_state (the 30004 byte as it came, active-low bits), feedback_age_ms.
 //            NaN while no packet is fresher than stale_after_ms.
+//   state    alarm_ids_known   1 when the alarm numbers below were read by GetErrorID() during
+//                              the alarm the newest packet shows (after it began and after the
+//                              last ClearError() sent from here), else 0 (no alarm included)
+//            alarm_id_count    how many, 0..kMaxAlarmIds (0 unless known)
+//            alarm_id_1 .. alarm_id_32  the ids in the reply's order; NaN past the count
 //
 // The requests run on this component's own thread, never in read() or write(), and each holds
 // the shared link's mutex from its first check to its last reading. Nothing is sent while the
-// arm is servoing. EnableRobot(), DisableRobot() and ClearError() are sent ONLY here, ONLY when
-// asked; RequestControl() is never sent by anything. Nothing is ever re-sent.
+// arm is servoing, except a read (DI, GetDO, GetErrorID) that the at-rest rule lets through
+// (lend_for_read, design 4 (g2)). The same thread reads GetErrorID() by itself, once an alarm is
+// seen (at most once a second while it is not known) and right after a ClearError() it sent.
+// EnableRobot(), DisableRobot() and ClearError() are sent ONLY here, ONLY when asked;
+// RequestControl() is never sent by anything. Nothing is ever re-sent.
 #ifndef NOVA2S_DRIVER__NOVA2S_DASHBOARD_HPP_
 #define NOVA2S_DRIVER__NOVA2S_DASHBOARD_HPP_
 
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "hardware_interface/system_interface.hpp"
@@ -67,7 +79,8 @@ enum class RequestResult : int
   kDone = 1,
   kBusy = 2,               // another request had not finished; this one was not started
   kInvalid = 3,            // an unknown kind, a terminal outside the cell's, a value not 0/1
-  kArmServoing = 4,        // the arm component owns the port (it is active)
+  kArmServoing = 4,        // the arm component owns the port (it is active); a read is let
+                           // through only by the at-rest rule (why_not_lent)
   kPortUnusable = 5,       // 29999 could not be opened (or the arm servos on a poisoned link)
   kNoFeedback = 6,         // no packet fresher than stale_after_ms
   kWrongState = 7,         // enable not from DISABLED, disable not from ENABLE, clear with no alarm
@@ -83,6 +96,9 @@ enum class RequestResult : int
   kCancelled = 16,         // taken, then the dashboard was deactivated before it started
 };
 
+// The most alarm numbers said; a reply with more is said as not known (never cut short).
+constexpr std::size_t kMaxAlarmIds = 32;
+
 struct DashboardConfig
 {
   std::string robot_ip;
@@ -97,6 +113,13 @@ struct DashboardConfig
   int inputs = 0;
 };
 
+// The at-rest rule (design 4 (g2)), the judgement alone: "" when a read may be lent the port
+// the arm servos on, judged on `sample` (a packet that came after the read was asked for);
+// else why not. `servo`, `faulted` and `stopping` are the SharedLink's, read with its mutex held.
+std::string why_not_lent(
+  const SharedLink::Servo & servo, bool faulted, bool stopping, const FeedbackSample & sample,
+  double at_rest_below_deg_s);
+
 std::optional<DashboardConfig> parse_dashboard_config(
   const hardware_interface::HardwareInfo & info, std::string * why);
 
@@ -104,6 +127,21 @@ class Nova2sDashboard : public hardware_interface::SystemInterface
 {
 public:
   ~Nova2sDashboard() override;
+
+  // For the tests: run on the worker, port held, right after late replies were skipped for a
+  // read while the arm servos. Set before configure only.
+  void set_after_skip_for_test(std::function<void()> f) {after_skip_for_test_ = std::move(f);}
+  // For the tests: run on the worker when it looks for the alarm numbers, before it takes its
+  // mutex to decide. Set before configure only.
+  void set_before_alarm_look_for_test(std::function<void()> f)
+  {
+    before_alarm_look_for_test_ = std::move(f);
+  }
+  // For the tests: run on the worker right before ClearError() is judged for the last time.
+  void set_before_clear_check_for_test(std::function<void()> f)
+  {
+    before_clear_check_for_test_ = std::move(f);
+  }
 
   CallbackReturn on_init(const hardware_interface::HardwareInfo & info) override;
   CallbackReturn on_configure(const rclcpp_lifecycle::State & previous_state) override;
@@ -145,13 +183,42 @@ private:
   enum class Watch { kStillAtRest, kMovedAndStopTried, kNotSeen };
   Watch watch_at_rest(std::chrono::steady_clock::time_point since, int window_ms,
     std::chrono::steady_clock::time_point answered_at, std::optional<Feedback> * last_seen);
-  Outcome io(const Request & request, RequestKind kind);
+  Outcome io(const Request & request, RequestKind kind, int read_timeout_ms);
+  // While the arm servos, with the port's mutex held: the reply timeout a read may use when the
+  // at-rest rule lends the port for it, judged on `sample` (a packet that came after the read was
+  // asked for), or nullopt with `why`.
+  std::optional<int> lend_for_read(
+    const std::optional<FeedbackSample> & sample, std::string * why);
+  bool arm_servoing() const;  // a look, with the port's mutex taken and let go
+  // GetErrorID(), with the port's mutex held on a usable link.
+  std::optional<std::vector<std::int32_t>> read_error_ids(int timeout_ms);
+  void look_for_alarm_ids();       // the worker, between requests
+  void read_back_alarm_ids();      // after a ClearError() it sent, the port's mutex held
+  // Which alarm a packet shows: the reader's alarm generation, and the ClearError() sent from
+  // here (each one ends the alarm before it). With mutex_ held.
+  struct AlarmKey
+  {
+    std::uint64_t generation = 0;
+    std::uint64_t clears = 0;
+    bool operator==(const AlarmKey & o) const
+    {
+      return generation == o.generation && clears == o.clears;
+    }
+  };
+  AlarmKey alarm_key(const FeedbackSample & sample) const;
+  void keep_alarm_ids(AlarmKey key, std::optional<std::vector<std::int32_t>> ids);
+  // `ids` if a packet that came after the reply still shows the alarm `key`; else nullopt.
+  std::optional<std::vector<std::int32_t>> still_the_same_alarm(
+    AlarmKey key, std::optional<std::vector<std::int32_t>> ids);
   bool at_rest(const Feedback & f) const;
   std::optional<FeedbackSample> fresh_sample() const;
   bool still_fresh(const FeedbackSample & sample) const;
   void end_worker();
 
   rclcpp::Logger logger_ = rclcpp::get_logger("Nova2sDashboard");
+  std::function<void()> after_skip_for_test_;
+  std::function<void()> before_alarm_look_for_test_;
+  std::function<void()> before_clear_check_for_test_;
   DashboardConfig config_;
   FeedbackReader feedback_;
   std::shared_ptr<SharedLink> link_;
@@ -162,6 +229,8 @@ private:
   double done_state_ = 0, result_state_ = 0, value_state_ = 0, error_id_state_ = 0,
     busy_state_ = 0;
   double seq_command_ = 0, kind_command_ = 0, terminal_command_ = 0, value_command_ = 0;
+  double alarm_ids_known_state_ = 0, alarm_id_count_state_ = 0;
+  std::array<double, kMaxAlarmIds> alarm_id_states_{};
 
   double last_seq_seen_ = 0.0;  // write() only
 
@@ -176,6 +245,17 @@ private:
   double busy_seq_ = 0.0;           // mutex_
   double finished_seq_ = 0.0;       // mutex_
   Outcome finished_;                // mutex_
+
+  // The alarm numbers (mutex_), said only while the newest fresh packet shows the alarm they
+  // were read in (AlarmKey): the reader counts a new alarm at every edge it sees, in every
+  // packet (FeedbackReader::alarm_generation), and each ClearError() sent ends one.
+  std::uint64_t clears_sent_ = 0;
+  AlarmKey ids_key_;
+  bool reading_ids_ = false;        // mutex_: the worker reads them on its own; on_deactivate waits
+  bool ids_known_ = false;
+  std::vector<std::int32_t> ids_;
+  std::chrono::steady_clock::time_point ids_tried_at_{};  // the last GetErrorID() sent
+  bool ids_tried_ = false;
 };
 
 }  // namespace nova2s_driver

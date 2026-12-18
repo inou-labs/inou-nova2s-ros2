@@ -46,6 +46,64 @@ DashboardLink::Result Nova2sSystem::call(const std::string & command, int timeou
   return link_->link.call(command, timeout_ms);
 }
 
+std::optional<DashboardLink::Result> Nova2sSystem::call_servoj(
+  const std::string & sentence, std::uint64_t command_seq, std::uint64_t packet_seq)
+{
+  if (!link_) {return DashboardLink::Result{};}
+  if (before_servoj_for_test_) {before_servoj_for_test_();}
+  std::unique_lock<std::mutex> lock(link_->mutex, std::try_to_lock);
+  bool waited = false;
+  if (!lock.owns_lock()) {
+    lock.lock();
+    waited = true;
+  }
+  // After any wait for the port (the dashboard held it for a read) the step was judged on what
+  // is now old: not sent, and the servo loop decides again at once from what is now (Codex, on #8).
+  if (waited) {return std::nullopt;}
+  // A late reply to a read the dashboard was lent the port for (and that it gave up on) may have
+  // come since: skipped, so it does not hold this ServoJ back (design 4 (g2)). First, so that the
+  // checks below are the last thing before the sentence goes out (Codex, on #8, round 3).
+  if (link_->link.poisoned()) {
+    link_->link.skip_late_replies();
+    if (after_skip_for_test_) {after_skip_for_test_();}
+  }
+  if (!still_as_judged(command_seq, packet_seq)) {return std::nullopt;}
+  auto & servo = link_->servo;
+  servo.any_sent = true;
+  servo.last_id_known = false;
+  servo.last_sent_at = Clock::now();
+  auto r = link_->link.call(sentence, config_.reply_timeout_ms);
+  if (r.outcome == DashboardLink::Outcome::kAnswered && r.reply.error_id == 0) {
+    if (auto id = queue_id_of(r.reply)) {
+      servo.last_sent_id = *id;
+      servo.last_id_known = true;
+    }
+  }
+  return r;
+}
+
+bool Nova2sSystem::still_as_judged(std::uint64_t command_seq, std::uint64_t packet_seq)
+{
+  // The last thing before the sentence goes out, the port already held: everything at once,
+  // in the one hold of mutex_ that raise_fault() and write() take too (Codex, on #8, rounds 1
+  // to 5). The step must still stand on what it was judged from, the very packet and the very
+  // command: a newer packet (the arm seen somewhere else, another CurrentCommandId) or a newer
+  // command (a cancel, a new goal) and it is not sent, and the servo loop judges it all again
+  // at once (decide_servo included) from the newest. And the arm itself: not faulted, not being
+  // ended, the packet not grown old, the controller manager still writing.
+  // A fault, a command or a packet that comes after this hold is let go comes after the step
+  // was sent, as it may after any send: the next tick sees it.
+  if (before_last_check_for_test_) {before_last_check_for_test_();}
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (faulted_ || !servo_running_) {return false;}
+  const auto sample = feedback_.latest();
+  if (!sample || sample->seq != packet_seq) {return false;}
+  if (!judge_feedback(*sample, true).empty()) {return false;}
+  if (command_seq_ != command_seq) {return false;}
+  return std::chrono::duration<double, std::milli>(Clock::now() - latest_command_at_).count() <=
+         config_.stale_after_ms;
+}
+
 void Nova2sSystem::done_servoing()
 {
   if (!link_) {return;}
@@ -283,6 +341,11 @@ CallbackReturn Nova2sSystem::on_activate(const rclcpp_lifecycle::State &)
   }
   link_->servoing = true;
   link_->servo_owner = this;
+  link_->servo = SharedLink::Servo{};
+  link_->servo.period_ms = config_.servo_period_ms;
+  link_->servo.reply_timeout_ms = config_.reply_timeout_ms;
+  link_->servo_faulted = false;
+  link_->servo_stopping = false;
   link_lock.unlock();
 
   // The first command is where the arm IS, so nothing jumps when a controller starts.
@@ -390,6 +453,13 @@ return_type Nova2sSystem::write(const rclcpp::Time &, const rclcpp::Duration &)
   auto command = to_controller_deg(position_commands_rad_);
   const ReadingMatch reading = reading_matcher_.classify(position_commands_rad_);
   std::lock_guard<std::mutex> lock(mutex_);
+  // Counted when what the servo thread would judge changes: a step judged on an older count is
+  // not sent (call_servoj; Codex, on #8, round 2).
+  if (command != latest_command_deg_ || reading != latest_command_reading_ ||
+    reading == ReadingMatch::kHeld)
+  {
+    ++command_seq_;
+  }
   latest_command_deg_ = command;
   latest_command_reading_ = reading;
   // A hold seen here is kept for the servo thread even if the next goal moves the command on
@@ -455,6 +525,10 @@ void Nova2sSystem::raise_fault(const std::string & why, bool send_stop)
 {
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    // Nothing more is lent to the dashboard's reads, from the same moment faulted_ is set, before
+    // the log (without the port's mutex; Codex, on #8, rounds 2 and 6). Only by the arm that
+    // servos: another component's fault says nothing of it.
+    if (link_ && link_->servo_owner.load() == this) {link_->servo_faulted = true;}
     if (!faulted_) {
       fault_ = why;
       stop_wanted_ = send_stop;
@@ -467,7 +541,11 @@ void Nova2sSystem::raise_fault(const std::string & why, bool send_stop)
 
 void Nova2sSystem::end_servo_thread()
 {
-  servo_running_ = false;
+  {
+    // In the hold still_as_judged() looks in: once this is let go, no step goes out.
+    std::lock_guard<std::mutex> lock(mutex_);
+    servo_running_ = false;
+  }
   wake_.notify_all();
   if (servo_thread_.joinable()) {servo_thread_.join();}
 }
@@ -480,6 +558,23 @@ void Nova2sSystem::stop_if_commanded(const std::string & because)
 }
 
 bool Nova2sSystem::stop_and_watch(const std::string & because)
+{
+  // Nothing is lent to the dashboard's reads while stopping, nor after a stop not confirmed.
+  // Said only by the arm that servos.
+  const bool mine = link_ && link_->servo_owner.load() == this;
+  if (mine) {link_->servo_stopping = true;}
+  const bool stopped = stop_and_watch_once(because);
+  if (stopped && mine) {
+    // Stop() took the queue away and the arm was seen at rest: nothing of ours is queued (as
+    // the servo loop's resume assumes).
+    std::lock_guard<std::mutex> lock(link_->mutex);
+    link_->servo.any_sent = false;
+    link_->servo_stopping = false;
+  }
+  return stopped;
+}
+
+bool Nova2sSystem::stop_and_watch_once(const std::string & because)
 {
   const auto began = Clock::now();
   auto r = call("Stop()", config_.stop_timeout_ms);
@@ -569,8 +664,10 @@ void Nova2sSystem::servo_loop()
     std::array<double, 6> command;
     Clock::time_point command_at;
     ReadingMatch reading = ReadingMatch::kNo;
+    std::uint64_t command_seq = 0;
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      command_seq = command_seq_;
       command = latest_command_deg_;
       reading = latest_command_reading_;
       // The latched hold is only for stopping what was sent. With nothing sent there is
@@ -645,8 +742,17 @@ void Nova2sSystem::servo_loop()
     command = decision.command_deg;  // as written, so the next step is judged from it
     const std::string sentence = servoj_command(
       command, decision.t_s, config_.servo_aheadtime, config_.servo_gain);
+    const auto previous = previous_send;
     previous_send = Clock::now();
-    auto r = call(sentence, config_.reply_timeout_ms);
+    auto sent = call_servoj(sentence, command_seq, sample->seq);
+    if (!sent) {
+      // Not sent: judged again at once, from the newest command and packet (a fault or a stop
+      // asked for meanwhile is handled at the top of the loop).
+      previous_send = previous;
+      next = Clock::now();
+      continue;
+    }
+    const DashboardLink::Result & r = *sent;
     switch (r.outcome) {
       case DashboardLink::Outcome::kAnswered: {
           if (r.reply.error_id != 0) {

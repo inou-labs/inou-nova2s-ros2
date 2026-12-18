@@ -8,6 +8,7 @@ Dobot Nova 2s の実機用 ros2_control ハードウェアインターフェー�
 - **`nova2s_driver/Nova2sDashboard`（ダッシュボード）**
   - 有効化・無効化・アラーム解除・デジタル IO を GPIO のコマンドインタフェースで受ける。
   - 安全状態を 30004 から GPIO の状態インタフェースに出す。
+  - アラーム中は、アラーム番号を `GetErrorID()` で読み、GPIO の状態インタフェースに出す。
 
 設計・根拠・確かめ方は [`docs/nova2s-driver-design.md`](../docs/nova2s-driver-design.md) にある。
 
@@ -33,7 +34,9 @@ DobotStudio Pro、Inou Robot Studio の `nova2s` アダプタ、Dobot の ROS �
 - 腕（`Nova2sSystem`）は、`EnableRobot()`・`DisableRobot()`・`ClearError()`・`RequestControl()` をどの経路からも送らない。
   動かせない状態（無効・アラーム・動作中）なら activate を断るだけ。
 - ダッシュボードは、要求されたときだけ `EnableRobot()`・`DisableRobot()`・`ClearError()` を送る。
-  - 腕が servo している（active）間は何も送らない。
+  - 腕が servo している（active）間は、読み（`DI`・`GetDO`・`GetErrorID`）のほかは何も送らない。
+    読みも、腕が静止していて、腕の ServoJ がキューに残っておらず、最後の ServoJ から2周期以上たっている
+    ときだけ送る（静止中の読みの規則、設計 §4 (g2)）。そうでなければ `ARM_SERVOING` で断る。
   - 腕が動いている間は何も送らない。
   - 有効化は DISABLED から、無効化は ENABLE からだけ送る。
   - アラーム解除はアラーム中だけ送る。解除は有効化しない。
@@ -46,6 +49,11 @@ DobotStudio Pro、Inou Robot Studio の `nova2s` アダプタ、Dobot の ROS �
 
 接頭辞は `<ros2_control name>` で、たとえば `nova2s_dashboard/request_seq` になる。
 記述では、同じ名前の `<gpio>` に下の command・state のインタフェースをすべて書く（例は `tools/dashboard_check_description.py`）。
+- アラーム番号の状態インタフェース（`alarm_ids_known`・`alarm_id_count`・`alarm_id_1`〜`alarm_id_32`）は、記述に書いていなくても
+  ハードウェアが自分で出す（`export_state_interfaces`）。
+  - それらを足す前に書かれた記述でも、そのまま起動し、`DashboardController` はアラーム番号を出す。
+  - これは `tools/check-dashboard-services.sh <ws> --without-alarm-ids` で確かめている。CI も両方を走らせる。
+  - 使う側は、記述をこの表とそろえるために、これらを `<gpio>` に足してよい（足さなくても動きは同じ）。
 
 | 種類 | 名前 | 意味 |
 |---|---|---|
@@ -59,6 +67,9 @@ DobotStudio Pro、Inou Robot Studio の `nova2s` アダプタ、Dobot の ROS �
 | state | `request_error_id` | コントローラが断ったときの ErrorID |
 | state | `request_busy` | 前の要求が終わる前に来たので断った要求の `request_seq`。結果の欄とは別に持つ |
 | state | `robot_mode`・`enable_status`・`running_status`・`error_status`・`collision_state`・`safety_state`・`feedback_age_ms` | 30004 の最新のパケット。`stale_after_ms` より古ければ NaN |
+| state | `alarm_ids_known` | 1：下のアラーム番号を、今のアラームの間に `GetErrorID()` で読んだ（アラームが始まった後、かつここから送った最後の `ClearError()` の後）。0：読んでいない・読めなかった・33個以上だった・アラームが無い |
+| state | `alarm_id_count` | 番号の数（0〜32）。`alarm_ids_known` が 0 なら 0 |
+| state | `alarm_id_1`〜`alarm_id_32` | 応答の順（制御器の分、続いて各関節のサーボの分）の番号。重複も残す。数より後ろは NaN |
 
 要求の扱い：
 - 要求は1つずつ。前の要求が終わる前に来た要求は待たせず、断る（`request_busy`）。
@@ -76,6 +87,15 @@ DobotStudio Pro、Inou Robot Studio の `nova2s` アダプタ、Dobot の ROS �
     controller manager から設定し直して戻す（ros2_control の標準の道筋）。
 - 同じコントローラの腕のコンポーネントが2つあれば、servo できるのは1つだけ。止めたと言えるのも、servo している本人だけ。
 - 出力を設定したら `GetDO` で読み返す。
+- アラーム番号（`GetErrorID()`）は、要求の合間と、要求を1つ終えるたびに、要求と同じスレッドが読む。
+  - アラームを見たら1回読む。読めなければ、1秒以上空けて読み直す。それより速くは送らない。
+  - ここから `ClearError()` を送り、アラームが残ったとき（`STILL_IN_ALARM`・`CONTROLLER_REFUSED`）は、同じ要求の中ですぐ読み直す。
+  - アラームが消えれば（30004 で見て）番号を捨てる。前のアラームの番号を次のアラームの番号として出すことは無い。
+  - 番号は、応答の後に届いたパケットが同じアラームを示すときだけ持つ（最大 `stale_after_ms` 待つ）。
+  - この読みの間に来た要求は `BUSY` で断る（待ち行列に入れない）。受け付け済みの要求があれば、その要求を先にする。
+  - 30004 で読めないバイトを捨てたら、その場で番号を出すのをやめる（次の良いパケットを待たない）。
+  - 応答は厳しく読む。届いたままの括弧の中が `[`・`]`・`,`・`-`・数字・空白（タブ・改行は含まない）だけで、リストのリストでなければ読めないとする。33個以上も読めないとする（切り詰めない）。
+  - 腕が servo している間は、静止中の読みの規則が通すときだけ送る。
 
 `request_seq` を書いてサービスにするのは、同じリポジトリの `nova2s_controllers/DashboardController`（設定とサービスは `nova2s_controllers/README.md`）。
 
@@ -86,7 +106,7 @@ DobotStudio Pro、Inou Robot Studio の `nova2s` アダプタ、Dobot の ROS �
 | `robot_ip` | |
 | `dashboard_port`・`feedback_port` | |
 | `connect_timeout_ms` | |
-| `reply_timeout_ms` | IO と `Stop()` の応答を待つ時間 |
+| `reply_timeout_ms` | IO・`GetErrorID()`・`Stop()` の応答を待つ時間。腕が servo している間の読みは、これと腕の `reply_timeout_ms` の短い方 |
 | `power_timeout_ms` | 電源・解除の応答を待つ時間と、その後に状態を見る時間 |
 | `stale_after_ms` | |
 | `at_rest_below_deg_s` | |

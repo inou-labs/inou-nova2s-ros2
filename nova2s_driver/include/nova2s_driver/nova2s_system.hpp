@@ -14,9 +14,13 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
+#include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "nova2s_driver/config.hpp"
@@ -54,6 +58,17 @@ public:
 
   // For the tests: why the hardware went to ERROR, or "" while it has not.
   std::string fault() const;
+  // For the tests: run on the servo thread after a ServoJ is judged, before the port is taken.
+  void set_before_servoj_for_test(std::function<void()> f) {before_servoj_for_test_ = std::move(f);}
+  // For the tests: run on the servo thread right after late replies were skipped, port held.
+  void set_after_skip_for_test(std::function<void()> f) {after_skip_for_test_ = std::move(f);}
+  // For the tests: run on the servo thread right before the last checks take mutex_.
+  void set_before_last_check_for_test(std::function<void()> f)
+  {
+    before_last_check_for_test_ = std::move(f);
+  }
+  // For the tests: a fault as read() or the servo thread raises one.
+  void raise_fault_for_test(const std::string & why) {raise_fault(why, true);}
 
 private:
   // Controller order (J1..J6, degrees) <-> URDF order (radians).
@@ -66,11 +81,24 @@ private:
   // Sends Stop() and watches 30004 until the arm is at rest. True only when Stop() was
   // accepted AND the arm was then SEEN at rest in two packets that came after the reply.
   bool stop_and_watch(const std::string & because);
+  bool stop_and_watch_once(const std::string & because);
   void end_servo_thread();
   void stop_if_commanded(const std::string & because);
   std::string judge_feedback(const FeedbackSample & sample, bool commanding) const;
   // One call on the shared command port, holding its mutex for the call only.
   DashboardLink::Result call(const std::string & command, int timeout_ms);
+  // A ServoJ, recorded for the dashboard's at-rest rule in the same hold of the mutex
+  // (shared_link.hpp, SharedLink::servo). nullopt, and nothing sent, when the port was not
+  // free at once (a read held it) or, judged again with it held, the arm has faulted, is being
+  // ended, or its feedback or commands are stale: the caller decides again.
+  // `command_seq`: command_seq_ when the step was judged; a newer one is not sent.
+  // `packet_seq`: the 30004 packet (FeedbackSample::seq) the step was judged from; if a newer
+  // one has come by the time the port is held, the step is not sent and is judged anew from it.
+  std::optional<DashboardLink::Result> call_servoj(
+    const std::string & sentence, std::uint64_t command_seq, std::uint64_t packet_seq);
+  // Everything the step to be sent was judged on, judged again at once in one hold of mutex_,
+  // the port held: the last thing before link.call().
+  bool still_as_judged(std::uint64_t command_seq, std::uint64_t packet_seq);
   // The arm no longer owns the port: lets the dashboard use it again.
   void done_servoing();
   // Lets go of the shared link; closes the connection when `close` (after an error, or when it
@@ -108,6 +136,10 @@ private:
   bool hold_seen_ = false;  // a kHeld since the servo thread last looked
   std::array<double, 6> hold_command_deg_{};  // the command it was, controller order
   std::chrono::steady_clock::time_point latest_command_at_{};  // when write() last ran
+  std::uint64_t command_seq_ = 0;  // counts changes of what write() hands over
+  std::function<void()> before_servoj_for_test_;  // set before activation only
+  std::function<void()> after_skip_for_test_;     // set before activation only
+  std::function<void()> before_last_check_for_test_;  // set before activation only
   std::string fault_;
   ServoHistory history_;  // servo thread only, once it runs
 };

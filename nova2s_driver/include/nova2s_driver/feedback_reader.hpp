@@ -24,6 +24,11 @@ struct FeedbackSample
 {
   Feedback feedback;
   std::chrono::steady_clock::time_point received_at;
+  // FeedbackReader::alarm_generation() as of this packet.
+  std::uint64_t alarm_generation = 0;
+  // Which latest() this is: one more for every packet that became latest() (packets()). Two
+  // samples with the same number are the same packet.
+  std::uint64_t seq = 0;
 };
 
 class FeedbackReader
@@ -61,6 +66,12 @@ public:
   void end_window_at(std::chrono::steady_clock::time_point end);
   SinceMark since_mark() const;
 
+  // Counts alarms as the reading thread sees EVERY packet, not only the newest: one more each
+  // time a packet shows an alarm (ErrorStatus, or RobotMode ERROR) after one that did not, or
+  // after an undecodable packet or bytes thrown away as no packet, or a silence longer than
+  // held_up_after_ms, or none since start(). An alarm cleared and another raised between two looks at latest() is two.
+  std::uint64_t alarm_generation() const;
+
   bool connected() const {return connected_.load();}
   std::string last_problem() const;
   std::uint64_t packets() const {return packets_.load();}
@@ -83,6 +94,9 @@ private:
   std::chrono::steady_clock::time_point window_end_ = std::chrono::steady_clock::time_point::max();
   SinceMark since_mark_;
   std::string problem_;
+  std::uint64_t alarm_generation_ = 0;  // mutex_
+  bool alarm_seen_ = false;             // mutex_: the last packet, read in time, showed an alarm
+  std::chrono::steady_clock::time_point alarm_seen_at_{};  // mutex_: when that packet was read
 };
 
 }  // namespace nova2s_driver

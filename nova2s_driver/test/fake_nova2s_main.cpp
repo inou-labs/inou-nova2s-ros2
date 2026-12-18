@@ -1,5 +1,8 @@
 // The fake controller on its own, for bringing the whole ROS side up without an arm. TEST ONLY.
 //   fake_nova2s_server [dashboard_port] [feedback_port]   (defaults 29999 30004, on 127.0.0.1)
+// SIGUSR1 raises an alarm, as at the pendant; GetErrorID() then answers with the text between
+// the braces in NOVA2S_FAKE_ERROR_ID_REPLY if it is set (e.g. "[[22,7],[],[22],[],[],[],[]]").
+// A ClearError() clears it.
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -10,7 +13,9 @@
 namespace
 {
 volatile std::sig_atomic_t quit = 0;
+volatile std::sig_atomic_t alarm_asked = 0;
 void on_signal(int) {quit = 1;}
+void on_alarm_signal(int) {alarm_asked = 1;}
 }
 
 int main(int argc, char ** argv)
@@ -19,6 +24,7 @@ int main(int argc, char ** argv)
   const auto feedback = static_cast<std::uint16_t>(argc > 2 ? std::atoi(argv[2]) : 30004);
   std::signal(SIGINT, on_signal);
   std::signal(SIGTERM, on_signal);
+  std::signal(SIGUSR1, on_alarm_signal);
   nova2s_driver::FakeNova2s fake(dashboard, feedback);
   std::printf(
     "FAKE Nova 2s (not a robot) on 127.0.0.1: commands %u, feedback %u\n",
@@ -27,6 +33,14 @@ int main(int argc, char ** argv)
   std::size_t seen = 0;
   while (!quit) {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    if (alarm_asked) {
+      alarm_asked = 0;
+      if (const char * reply = std::getenv("NOVA2S_FAKE_ERROR_ID_REPLY")) {
+        fake.set_error_id_reply(reply);
+      }
+      fake.raise_alarm();
+      std::printf("fake: alarm raised\n");
+    }
     auto sentences = fake.sentences();
     for (; seen < sentences.size(); ++seen) {
       if (sentences[seen].rfind("ServoJ(", 0) != 0) {

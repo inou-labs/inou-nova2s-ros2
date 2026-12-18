@@ -8,6 +8,7 @@ Never point this at a real arm: it sends EnableRobot()/DisableRobot()/DOInstant(
 """
 import math
 import os
+import signal
 import sys
 import time
 
@@ -46,6 +47,16 @@ class Check(Node):
         print(f"{'ok  ' if ok else 'FAIL'} {what}: {result.code} ({result.meaning}) value={result.value}")
         if not ok:
             self.failures.append(what)
+
+    def wait_safety(self, what, timeout_s):
+        """The first safety_state, from now on, for which what(msg) holds; None if none came."""
+        self.safety = None
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            rclpy.spin_once(self, timeout_sec=0.1)
+            if self.safety is not None and what(self.safety):
+                return self.safety
+        return None
 
     def power(self, which):
         return self.call(Power, f"{CONTROLLER}/{which}", Power.Request()).result
@@ -88,6 +99,9 @@ def main():
                   f"readable={s.readable} protective_stop={s.protective_stop}")
             if not (s.fresh and s.readable and not s.protective_stop and s.robot_mode == 5):
                 node.failures.append("safety_state did not say a fresh, enabled, unstopped arm")
+            # No alarm: no numbers claimed.
+            if s.alarm_ids_known or list(s.alarm_ids):
+                node.failures.append("safety_state claimed alarm numbers without an alarm")
 
         # The arm starts inactive: the dashboard may speak.
         node.expect("disable", node.power("disable"), DashboardResult.DONE)
@@ -110,20 +124,46 @@ def main():
                     node.call(ReadSignal, CONTROLLER + "/read_input", ReadSignal.Request(terminal=9)).result,
                     DashboardResult.INVALID)
 
-        # The arm servoing: the dashboard sends nothing.
+        # The arm servoing: the dashboard sends nothing but a read, and that only while the arm is
+        # at rest with nothing of its own queued (no controller claims the arm here, so it is).
         ok = node.arm(True)
         print(f"{'ok  ' if ok else 'FAIL'} activating the enabled arm: {ok}")
         if not ok:
             node.failures.append("the enabled arm did not activate")
         node.expect("disable while servoing", node.power("disable"), DashboardResult.ARM_SERVOING)
-        node.expect("read_input while servoing",
-                    node.call(ReadSignal, CONTROLLER + "/read_input", ReadSignal.Request(terminal=1)).result,
+        node.expect("set_output while servoing",
+                    node.call(SetOutput, CONTROLLER + "/set_output", SetOutput.Request(terminal=2, level=False)).result,
                     DashboardResult.ARM_SERVOING)
+        node.expect("read_input while servoing, at rest",
+                    node.call(ReadSignal, CONTROLLER + "/read_input", ReadSignal.Request(terminal=1)).result,
+                    DashboardResult.DONE)
+        r = node.call(ReadSignal, CONTROLLER + "/read_output", ReadSignal.Request(terminal=2)).result
+        node.expect("read_output while servoing, at rest", r, DashboardResult.DONE)
+        if r.value != 1.0:
+            node.failures.append("read_output 2 while servoing did not read 1")
         ok = node.arm(False)
         print(f"{'ok  ' if ok else 'FAIL'} deactivating the arm: {ok}")
         if not ok:
             node.failures.append("the arm did not deactivate")
         node.expect("disable after the arm stopped", node.power("disable"), DashboardResult.DONE)
+
+        # An alarm on the fake (SIGUSR1): its numbers reach ~/safety_state as the controller said
+        # them, in order and a repeated one kept; after the clear, none.
+        os.kill(int(os.environ["NOVA2S_FAKE_PID"]), signal.SIGUSR1)
+        expected_ids = [22, 7, 22]  # NOVA2S_FAKE_ERROR_ID_REPLY in check-dashboard-services.sh
+        s = node.wait_safety(lambda m: m.alarm and m.alarm_ids_known, 10.0)
+        got = list(s.alarm_ids) if s else None
+        ok = s is not None and got == expected_ids
+        print(f"{'ok  ' if ok else 'FAIL'} alarm numbers in safety_state: {got}")
+        if not ok:
+            node.failures.append(f"safety_state did not say the alarm numbers {expected_ids}: {got}")
+        node.expect("clear the alarm", node.power("clear_error"), DashboardResult.DONE)
+        s = node.wait_safety(lambda m: not m.alarm, 10.0)
+        ok = s is not None and not s.alarm_ids_known and list(s.alarm_ids) == []
+        print(f"{'ok  ' if ok else 'FAIL'} no alarm numbers after the clear: "
+              f"{(s.alarm_ids_known, list(s.alarm_ids)) if s else None}")
+        if not ok:
+            node.failures.append("safety_state still said alarm numbers after the clear")
     except Exception as e:  # noqa: BLE001 - the check reports, never hides
         node.failures.append(str(e))
     print("FAILURES: " + ", ".join(node.failures) if node.failures else "ALL OK")

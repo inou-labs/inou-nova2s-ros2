@@ -111,7 +111,8 @@ std::optional<Reply> parse_reply(const std::string & raw, std::string * why)
 
   Reply reply;
   reply.error_id = error_id;
-  reply.values = split_commas(text.substr(open + 1, close - open - 1));
+  reply.inside_braces = text.substr(open + 1, close - open - 1);
+  reply.values = split_commas(reply.inside_braces);
   std::string echo = trim(text.substr(close + 1));
   if (!echo.empty() && echo.front() == ',') {echo = trim(echo.substr(1));}
   // The echo is ONE command and ends where it ends: a reply with something after it is one
@@ -168,6 +169,56 @@ std::optional<unsigned long long> queue_id_of(const Reply & reply)
     return std::nullopt;  // not digits, or too large: no queue id
   }
   return id;
+}
+
+std::optional<std::vector<std::int32_t>> parse_error_ids(const Reply & reply, std::size_t max_ids)
+{
+  // The text as it came, not as split_commas trimmed it: a tab or a line break is refused
+  // (Codex, on #8, round 3).
+  const std::string & text = reply.inside_braces;
+  for (char c : text) {
+    if (!(c == '[' || c == ']' || c == ',' || c == '-' || c == ' ' ||
+      std::isdigit(static_cast<unsigned char>(c))))
+    {
+      return std::nullopt;
+    }
+  }
+  std::size_t at = 0;
+  auto skip_spaces = [&] {while (at < text.size() && text[at] == ' ') {++at;}};
+  auto take = [&](char c) {
+      skip_spaces();
+      if (at < text.size() && text[at] == c) {
+        ++at;
+        return true;
+      }
+      return false;
+    };
+  std::vector<std::int32_t> ids;
+  if (!take('[')) {return std::nullopt;}
+  // One list per source, at least the controller's.
+  do {
+    if (!take('[')) {return std::nullopt;}
+    if (!take(']')) {
+      do {
+        skip_spaces();
+        const std::size_t begin = at;
+        if (at < text.size() && text[at] == '-') {++at;}
+        while (at < text.size() && std::isdigit(static_cast<unsigned char>(text[at]))) {++at;}
+        std::int32_t id = 0;
+        auto parsed = std::from_chars(text.data() + begin, text.data() + at, id);
+        if (at == begin || parsed.ec != std::errc() || parsed.ptr != text.data() + at) {
+          return std::nullopt;  // no number, or one too large for an int32
+        }
+        if (ids.size() >= max_ids) {return std::nullopt;}  // more than said: not cut short
+        ids.push_back(id);
+      } while (take(','));
+      if (!take(']')) {return std::nullopt;}
+    }
+  } while (take(','));
+  if (!take(']')) {return std::nullopt;}
+  skip_spaces();
+  if (at != text.size()) {return std::nullopt;}
+  return ids;
 }
 
 std::string explain_refusal(const std::string & said)
