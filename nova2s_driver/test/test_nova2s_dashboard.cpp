@@ -961,6 +961,33 @@ TEST_F(DashboardTest, AStepIsNotSentWhenANewerPacketHasComeAndIsJudgedAgainFromI
   (void)arm->on_error(state);
 }
 
+TEST_F(DashboardTest, AFaultRaisedWhileTheLastChecksWaitForTheirMutexIsSeen)
+{
+  // read() raises a fault while the servo thread, the port held, waits for mutex_ to make the
+  // last checks: the step does not go out (Codex, on #8, round 5).
+  ASSERT_TRUE(bring_up());
+  arm = make_arm();
+  ASSERT_EQ(arm->on_configure(state), CallbackReturn::SUCCESS);
+  auto target_deg = std::make_shared<std::atomic<double>>(0.0);
+  auto armed = std::make_shared<std::atomic<bool>>(false);
+  Nova2sSystem * a = arm.get();
+  arm->set_before_last_check_for_test([armed, a] {
+      if (!armed->exchange(false)) {return;}
+      a->raise_fault_for_test("raised meanwhile");
+    });
+  ASSERT_EQ(arm->on_activate(state), CallbackReturn::SUCCESS);
+  run_arm([target_deg](double) {return target_deg->load();});
+  std::this_thread::sleep_for(150ms);
+  *armed = true;
+  *target_deg = 0.5;
+  ASSERT_TRUE(wait_until([&] {return !armed->load();}, 1000ms));
+  ASSERT_TRUE(wait_until([&] {return arm_error.load();}, 1000ms));
+  EXPECT_EQ(fake.count("ServoJ"), 0u);
+  EXPECT_EQ(arm->fault(), "raised meanwhile");
+  stop_arm_loop();
+  (void)arm->on_error(state);
+}
+
 TEST_F(DashboardTest, AReadIsJudgedOnTheNewestPacketNotTheOneTakenBefore)
 {
   // The packet taken before the port showed the arm at rest; while a late reply is skipped the
@@ -1242,6 +1269,71 @@ TEST_F(DashboardTest, ARequestWhileTheWorkersGetErrorIdIsOutIsRefusedNotQueued)
   for (int i = 0; i < 5; ++i) {cycle(); std::this_thread::sleep_for(8ms);}
   EXPECT_EQ(fake.count("DOInstant"), 0u);
   EXPECT_NE(state_of("request_done"), seq);
+}
+
+TEST_F(DashboardTest, ARequestTakenBeforeTheWorkerLooksForTheNumbersGoesFirst)
+{
+  // The order pinned: the request is taken while the worker is about to look for the alarm
+  // numbers. It goes first, not behind a GetErrorID() whose reply never comes (Codex, on #8,
+  // round 5).
+  fake.raise_alarm();
+  fake.knobs.swallow_error_id = true;
+  auto armed = std::make_shared<std::atomic<bool>>(false);
+  auto entered = std::make_shared<std::atomic<bool>>(false);
+  auto go_on = std::make_shared<std::atomic<bool>>(false);
+  dashboard->set_before_alarm_look_for_test([armed, entered, go_on] {
+      if (!armed->exchange(false)) {return;}
+      *entered = true;
+      const auto until = std::chrono::steady_clock::now() + 2s;
+      while (!*go_on && std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(1ms);
+      }
+    });
+  ASSERT_TRUE(bring_up());
+  *armed = true;
+  const auto until = std::chrono::steady_clock::now() + 2s;
+  while (!*entered && std::chrono::steady_clock::now() < until) {
+    std::this_thread::sleep_for(1ms);
+  }
+  ASSERT_TRUE(entered->load());
+  send(RequestKind::kReadInput, 1);  // taken: nothing else is running
+  *go_on = true;
+  EXPECT_EQ(wait_for(seq).result, RequestResult::kDone);
+  const auto said = fake.sentences();
+  std::size_t di = said.size(), error_id = said.size();
+  for (std::size_t i = 0; i < said.size(); ++i) {
+    if (di == said.size() && said[i] == "DI(1)") {di = i;}
+    if (error_id == said.size() && said[i] == "GetErrorID()") {error_id = i;}
+  }
+  ASSERT_LT(di, said.size());
+  EXPECT_LT(di, error_id);  // the request first; GetErrorID(), if yet, after it
+}
+
+TEST_F(DashboardTest, NumbersAreNotSaidOnceAPacketIsLostEvenBeforeTheNextComes)
+{
+  // Broken packets and then none for a while: the last good one is still fresh and shows the
+  // same alarm, but what came between is unknown (Codex, on #8, round 5). Two: one alone could
+  // be the start of a packet still coming; the second makes the reader throw bytes away.
+  fake.set_alarm_ids({22});
+  fake.raise_alarm();
+  ASSERT_TRUE(bring_up());
+  ASSERT_TRUE(wait_until([&] {return state_of("alarm_ids_known") == 1.0;}, 2000ms));
+  fake.knobs.corrupt_packets = 2;
+  const auto until = std::chrono::steady_clock::now() + 1s;
+  while (fake.knobs.corrupt_packets > 0 && std::chrono::steady_clock::now() < until) {
+    std::this_thread::sleep_for(500us);
+  }
+  fake.knobs.feedback_paused = true;  // no good packet after the broken ones, for now
+  std::this_thread::sleep_for(3ms);   // the broken ones read
+  bool said = false;
+  const auto lost_at = std::chrono::steady_clock::now();
+  while (std::chrono::steady_clock::now() - lost_at < 30ms) {
+    cycle();
+    said = said || state_of("alarm_ids_known") == 1.0;
+    std::this_thread::sleep_for(1ms);
+  }
+  fake.knobs.feedback_paused = false;
+  EXPECT_FALSE(said);
 }
 
 TEST_F(DashboardTest, DeactivatingWaitsForTheWorkersOwnRead)

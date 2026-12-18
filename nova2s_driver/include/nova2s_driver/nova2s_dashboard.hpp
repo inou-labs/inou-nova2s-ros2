@@ -131,6 +131,12 @@ public:
   // For the tests: run on the worker, port held, right after late replies were skipped for a
   // read while the arm servos. Set before configure only.
   void set_after_skip_for_test(std::function<void()> f) {after_skip_for_test_ = std::move(f);}
+  // For the tests: run on the worker when it looks for the alarm numbers, before it takes its
+  // mutex to decide. Set before configure only.
+  void set_before_alarm_look_for_test(std::function<void()> f)
+  {
+    before_alarm_look_for_test_ = std::move(f);
+  }
 
   CallbackReturn on_init(const hardware_interface::HardwareInfo & info) override;
   CallbackReturn on_configure(const rclcpp_lifecycle::State & previous_state) override;
@@ -206,6 +212,7 @@ private:
 
   rclcpp::Logger logger_ = rclcpp::get_logger("Nova2sDashboard");
   std::function<void()> after_skip_for_test_;
+  std::function<void()> before_alarm_look_for_test_;
   DashboardConfig config_;
   FeedbackReader feedback_;
   std::shared_ptr<SharedLink> link_;

@@ -8,6 +8,7 @@ Never point this at a real arm: it sends EnableRobot()/DisableRobot()/DOInstant(
 """
 import math
 import os
+import signal
 import sys
 import time
 
@@ -46,6 +47,16 @@ class Check(Node):
         print(f"{'ok  ' if ok else 'FAIL'} {what}: {result.code} ({result.meaning}) value={result.value}")
         if not ok:
             self.failures.append(what)
+
+    def wait_safety(self, what, timeout_s):
+        """The first safety_state, from now on, for which what(msg) holds; None if none came."""
+        self.safety = None
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            rclpy.spin_once(self, timeout_sec=0.1)
+            if self.safety is not None and what(self.safety):
+                return self.safety
+        return None
 
     def power(self, which):
         return self.call(Power, f"{CONTROLLER}/{which}", Power.Request()).result
@@ -135,6 +146,24 @@ def main():
         if not ok:
             node.failures.append("the arm did not deactivate")
         node.expect("disable after the arm stopped", node.power("disable"), DashboardResult.DONE)
+
+        # An alarm on the fake (SIGUSR1): its numbers reach ~/safety_state as the controller said
+        # them, in order and a repeated one kept; after the clear, none.
+        os.kill(int(os.environ["NOVA2S_FAKE_PID"]), signal.SIGUSR1)
+        expected_ids = [22, 7, 22]  # NOVA2S_FAKE_ERROR_ID_REPLY in check-dashboard-services.sh
+        s = node.wait_safety(lambda m: m.alarm and m.alarm_ids_known, 10.0)
+        got = list(s.alarm_ids) if s else None
+        ok = s is not None and got == expected_ids
+        print(f"{'ok  ' if ok else 'FAIL'} alarm numbers in safety_state: {got}")
+        if not ok:
+            node.failures.append(f"safety_state did not say the alarm numbers {expected_ids}: {got}")
+        node.expect("clear the alarm", node.power("clear_error"), DashboardResult.DONE)
+        s = node.wait_safety(lambda m: not m.alarm, 10.0)
+        ok = s is not None and not s.alarm_ids_known and list(s.alarm_ids) == []
+        print(f"{'ok  ' if ok else 'FAIL'} no alarm numbers after the clear: "
+              f"{(s.alarm_ids_known, list(s.alarm_ids)) if s else None}")
+        if not ok:
+            node.failures.append("safety_state still said alarm numbers after the clear")
     except Exception as e:  # noqa: BLE001 - the check reports, never hides
         node.failures.append(str(e))
     print("FAILURES: " + ", ".join(node.failures) if node.failures else "ALL OK")

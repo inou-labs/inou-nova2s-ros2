@@ -67,26 +67,7 @@ std::optional<DashboardLink::Result> Nova2sSystem::call_servoj(
     link_->link.skip_late_replies();
     if (after_skip_for_test_) {after_skip_for_test_();}
   }
-  // Right before it goes out, the step must still stand on what it was judged from: the very
-  // packet and the very command (Codex, on #8, rounds 1 to 4). A newer packet (the arm seen
-  // somewhere else, another CurrentCommandId) or a newer command (a cancel, a new goal) and the
-  // step is not sent: the servo loop judges it all again at once (decide_servo included) from
-  // the newest. Then the arm's own state: faulted, asked to stop, the packet grown old.
-  // write() may still hand over a newer command, or a packet come, after this, as either may
-  // right after any send: the next tick judges it as ever.
-  if (faulted_ || !servo_running_) {return std::nullopt;}
-  const auto sample = feedback_.latest();
-  if (!sample || sample->seq != packet_seq) {return std::nullopt;}
-  if (!judge_feedback(*sample, true).empty()) {return std::nullopt;}
-  {
-    std::lock_guard<std::mutex> command_lock(mutex_);
-    if (command_seq_ != command_seq) {return std::nullopt;}
-    if (std::chrono::duration<double, std::milli>(Clock::now() - latest_command_at_).count() >
-      config_.stale_after_ms)
-    {
-      return std::nullopt;
-    }
-  }
+  if (!still_as_judged(command_seq, packet_seq)) {return std::nullopt;}
   auto & servo = link_->servo;
   servo.any_sent = true;
   servo.last_id_known = false;
@@ -99,6 +80,28 @@ std::optional<DashboardLink::Result> Nova2sSystem::call_servoj(
     }
   }
   return r;
+}
+
+bool Nova2sSystem::still_as_judged(std::uint64_t command_seq, std::uint64_t packet_seq)
+{
+  // The last thing before the sentence goes out, the port already held: everything at once,
+  // in the one hold of mutex_ that raise_fault() and write() take too (Codex, on #8, rounds 1
+  // to 5). The step must still stand on what it was judged from, the very packet and the very
+  // command: a newer packet (the arm seen somewhere else, another CurrentCommandId) or a newer
+  // command (a cancel, a new goal) and it is not sent, and the servo loop judges it all again
+  // at once (decide_servo included) from the newest. And the arm itself: not faulted, not being
+  // ended, the packet not grown old, the controller manager still writing.
+  // A fault, a command or a packet that comes after this hold is let go comes after the step
+  // was sent, as it may after any send: the next tick sees it.
+  if (before_last_check_for_test_) {before_last_check_for_test_();}
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (faulted_ || !servo_running_) {return false;}
+  const auto sample = feedback_.latest();
+  if (!sample || sample->seq != packet_seq) {return false;}
+  if (!judge_feedback(*sample, true).empty()) {return false;}
+  if (command_seq_ != command_seq) {return false;}
+  return std::chrono::duration<double, std::milli>(Clock::now() - latest_command_at_).count() <=
+         config_.stale_after_ms;
 }
 
 void Nova2sSystem::done_servoing()
@@ -537,7 +540,11 @@ void Nova2sSystem::raise_fault(const std::string & why, bool send_stop)
 
 void Nova2sSystem::end_servo_thread()
 {
-  servo_running_ = false;
+  {
+    // In the hold still_as_judged() looks in: once this is let go, no step goes out.
+    std::lock_guard<std::mutex> lock(mutex_);
+    servo_running_ = false;
+  }
   wake_.notify_all();
   if (servo_thread_.joinable()) {servo_thread_.join();}
 }

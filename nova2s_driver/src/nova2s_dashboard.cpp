@@ -303,10 +303,14 @@ return_type Nova2sDashboard::read(const rclcpp::Time &, const rclcpp::Duration &
     collision_state_ = safety_state_ = kNan;
   }
   feedback_age_ms_ = age_ms;
+  // Bytes thrown away since that packet (a broken one) start a new generation at once: the
+  // numbers are no longer said while that packet is still the newest (Codex, on #8, round 5).
+  const bool nothing_lost_since =
+    sample && sample->alarm_generation == feedback_.alarm_generation();
   std::lock_guard<std::mutex> lock(mutex_);
   // Said only for the alarm they were read in, and only while a fresh packet still shows it.
   const bool known = sample && age_ms <= config_.stale_after_ms && in_alarm(sample->feedback) &&
-    ids_known_ && ids_key_ == alarm_key(*sample);
+    nothing_lost_since && ids_known_ && ids_key_ == alarm_key(*sample);
   alarm_ids_known_state_ = known ? 1.0 : 0.0;
   alarm_id_count_state_ = known ? static_cast<double>(ids_.size()) : 0.0;
   for (std::size_t i = 0; i < kMaxAlarmIds; ++i) {
@@ -486,10 +490,14 @@ void Nova2sDashboard::look_for_alarm_ids()
 {
   auto s = feedback_.latest();
   if (!s || !still_fresh(*s) || !in_alarm(s->feedback)) {return;}
+  if (before_alarm_look_for_test_) {before_alarm_look_for_test_();}
   AlarmKey key;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!accepting_) {return;}
+    // A request taken already goes first: it is not kept waiting behind this read (Codex, on
+    // #8, round 5). Looked at again after it.
+    if (pending_ || busy_) {return;}
     key = alarm_key(*s);
     if (ids_known_ && ids_key_ == key) {return;}
     if (ids_tried_ && Clock::now() - ids_tried_at_ < kAlarmIdsRetry) {return;}

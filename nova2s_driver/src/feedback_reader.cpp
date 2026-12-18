@@ -121,9 +121,12 @@ void FeedbackReader::run()
           auto start = find_feedback(buffer.data(), buffer.size());
           // Bytes thrown away are a packet not read: whatever it said of the alarm is unknown,
           // so the next alarm is a new one (Codex, on #8, round 2).
+          // A new generation at once, not only at the next alarm: whatever was read for the
+          // alarm before is no longer said for it (Codex, on #8, round 5).
           auto discarded = [&] {
               std::lock_guard<std::mutex> lock(mutex_);
               alarm_seen_ = false;
+              ++alarm_generation_;
             };
           if (start < 0) {
             // Keep a tail that may be the beginning of a packet.
@@ -147,6 +150,7 @@ void FeedbackReader::run()
           if (!decoded) {
             problem_ = why;
             alarm_seen_ = false;  // a packet whose alarm is unknown ends what is known
+            ++alarm_generation_;
             continue;
           }
           {

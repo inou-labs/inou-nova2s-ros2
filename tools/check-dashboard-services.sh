@@ -47,7 +47,9 @@ PIDS=""
 # Ports the kernel picks (0), so none is one already taken by something else. The fake says
 # which it bound; nothing is started until it has, and the ports used are those it said. A
 # port it bound is its own (no SO_REUSEPORT), so every connection to it reaches the fake.
-"${WS}/build/nova2s_driver/fake_nova2s_server" 0 0 > "${WORK}/fake.log" 2>&1 &
+# The alarm the check raises (SIGUSR1): its numbers in a given order, one twice, over two lists.
+NOVA2S_FAKE_ERROR_ID_REPLY='[[22,7],[],[22],[],[],[],[]]' \
+  "${WS}/build/nova2s_driver/fake_nova2s_server" 0 0 > "${WORK}/fake.log" 2>&1 &
 FAKE=$!
 PIDS="$PIDS ${FAKE}"
 DP=""
@@ -101,7 +103,7 @@ if ! timeout 60 ros2 run controller_manager spawner nova2s_dashboard_controller 
 fi
 
 status=0
-timeout 120 python3 "${HERE}/check_dashboard_services.py" || status=$?
+NOVA2S_FAKE_PID="${FAKE}" timeout 120 python3 "${HERE}/check_dashboard_services.py" || status=$?
 echo "--- fake controller saw:"
 grep -v "ServoJ" "${WORK}/fake.log" || true
 if [[ ${status} -ne 0 ]]; then
