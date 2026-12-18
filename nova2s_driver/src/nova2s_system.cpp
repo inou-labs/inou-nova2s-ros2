@@ -57,17 +57,26 @@ std::optional<DashboardLink::Result> Nova2sSystem::call_servoj(
     lock.lock();
     waited = true;
   }
-  // Judged again with the port held (Codex, on #8): the dashboard may have held it for a read,
-  // and in the meantime the arm may have faulted, been asked to stop, or lost its feedback or
-  // its commands. After any wait the step was judged on what is now old: not sent, and the
-  // servo loop decides again at once from what is now.
-  if (waited || faulted_ || !servo_running_) {return std::nullopt;}
+  // After any wait for the port (the dashboard held it for a read) the step was judged on what
+  // is now old: not sent, and the servo loop decides again at once from what is now (Codex, on #8).
+  if (waited) {return std::nullopt;}
+  // A late reply to a read the dashboard was lent the port for (and that it gave up on) may have
+  // come since: skipped, so it does not hold this ServoJ back (design 4 (g2)). First, so that the
+  // checks below are the last thing before the sentence goes out (Codex, on #8, round 3).
+  if (link_->link.poisoned()) {
+    link_->link.skip_late_replies();
+    if (after_skip_for_test_) {after_skip_for_test_();}
+  }
+  // Judged again, right before it goes out: the arm may have faulted, been asked to stop, or lost
+  // its feedback or its commands, and the very command the step was judged on must still be the
+  // newest (a cancel or a new goal written since is judged anew; Codex, on #8, rounds 1 to 3).
+  // write() may still hand over a newer command after this, as it may right after any send: the
+  // next tick judges it as ever.
+  if (faulted_ || !servo_running_) {return std::nullopt;}
   const auto sample = feedback_.latest();
   if (!sample || !judge_feedback(*sample, true).empty()) {return std::nullopt;}
   {
     std::lock_guard<std::mutex> command_lock(mutex_);
-    // The very command the step was judged on, still the newest: a cancel or a new goal
-    // written since (however the thread was held up) is judged anew (Codex, on #8, round 2).
     if (command_seq_ != command_seq) {return std::nullopt;}
     if (std::chrono::duration<double, std::milli>(Clock::now() - latest_command_at_).count() >
       config_.stale_after_ms)
@@ -75,9 +84,6 @@ std::optional<DashboardLink::Result> Nova2sSystem::call_servoj(
       return std::nullopt;
     }
   }
-  // A late reply to a read the dashboard was lent the port for (and that it gave up on) may have
-  // come since: skipped, so it does not hold this ServoJ back (design 4 (g2)).
-  if (link_->link.poisoned()) {link_->link.skip_late_replies();}
   auto & servo = link_->servo;
   servo.any_sent = true;
   servo.last_id_known = false;

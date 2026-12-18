@@ -60,6 +60,8 @@ public:
   std::string fault() const;
   // For the tests: run on the servo thread after a ServoJ is judged, before the port is taken.
   void set_before_servoj_for_test(std::function<void()> f) {before_servoj_for_test_ = std::move(f);}
+  // For the tests: run on the servo thread right after late replies were skipped, port held.
+  void set_after_skip_for_test(std::function<void()> f) {after_skip_for_test_ = std::move(f);}
 
 private:
   // Controller order (J1..J6, degrees) <-> URDF order (radians).
@@ -124,6 +126,7 @@ private:
   std::chrono::steady_clock::time_point latest_command_at_{};  // when write() last ran
   std::uint64_t command_seq_ = 0;  // counts changes of what write() hands over
   std::function<void()> before_servoj_for_test_;  // set before activation only
+  std::function<void()> after_skip_for_test_;     // set before activation only
   std::string fault_;
   ServoHistory history_;  // servo thread only, once it runs
 };

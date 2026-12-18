@@ -154,6 +154,16 @@ TEST(ErrorIds, AnythingElseIsNotRead)
   EXPECT_TRUE(ids_in("0,{[[-2147483648,2147483647]]},GetErrorID();"));
 }
 
+TEST(ErrorIds, OnlySpacesAreAllowedBetweenTheNumbersAsTheyCame)
+{
+  // Checked on the text as it came, not as split at the commas and trimmed (Codex, on #8,
+  // round 3).
+  EXPECT_FALSE(ids_in("0,{[[22,\t7]]},GetErrorID();"));
+  EXPECT_FALSE(ids_in("0,{[[22,\r7]]},GetErrorID();"));
+  EXPECT_FALSE(ids_in("0,{[[22],\n[7]]},GetErrorID();"));
+  EXPECT_TRUE(ids_in("0,{[[22, 7], [1]]},GetErrorID();"));
+}
+
 TEST(ErrorIds, MoreThanTheMostIsNotKnownNeverCutShort)
 {
   std::string list;

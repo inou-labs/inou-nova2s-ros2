@@ -111,7 +111,8 @@ std::optional<Reply> parse_reply(const std::string & raw, std::string * why)
 
   Reply reply;
   reply.error_id = error_id;
-  reply.values = split_commas(text.substr(open + 1, close - open - 1));
+  reply.inside_braces = text.substr(open + 1, close - open - 1);
+  reply.values = split_commas(reply.inside_braces);
   std::string echo = trim(text.substr(close + 1));
   if (!echo.empty() && echo.front() == ',') {echo = trim(echo.substr(1));}
   // The echo is ONE command and ends where it ends: a reply with something after it is one
@@ -172,13 +173,9 @@ std::optional<unsigned long long> queue_id_of(const Reply & reply)
 
 std::optional<std::vector<std::int32_t>> parse_error_ids(const Reply & reply, std::size_t max_ids)
 {
-  // parse_reply cut the braces' text at its commas; put back together, it is what came
-  // (less the spaces around the commas).
-  std::string text;
-  for (std::size_t i = 0; i < reply.values.size(); ++i) {
-    if (i > 0) {text += ',';}
-    text += reply.values[i];
-  }
+  // The text as it came, not as split_commas trimmed it: a tab or a line break is refused
+  // (Codex, on #8, round 3).
+  const std::string & text = reply.inside_braces;
   for (char c : text) {
     if (!(c == '[' || c == ']' || c == ',' || c == '-' || c == ' ' ||
       std::isdigit(static_cast<unsigned char>(c))))

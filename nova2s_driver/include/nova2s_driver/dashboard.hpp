@@ -20,6 +20,7 @@ struct Reply
 {
   int error_id = 0;
   std::vector<std::string> values;  // the bracketed values, unparsed
+  std::string inside_braces;        // what came between the braces, as it came
   std::string echo;                 // the command echoed back, without ';'
 };
 
@@ -41,7 +42,8 @@ std::optional<unsigned long long> queue_id_of(const Reply & reply);
 // The alarm numbers in GetErrorID()'s reply, flat and in the reply's order: the controller's
 // list first, then each joint servo's, duplicates kept. V4 replies
 //   ErrorID,{[[id,...],[id,...],...]},GetErrorID();
-// Strict: inside the braces only '[', ']', ',', '-', digits and spaces, one outer list of lists
+// Strict: inside the braces (as they came, Reply::inside_braces) only '[', ']', ',', '-', digits
+// and spaces (no tab, no line break), one outer list of lists
 // of integers that fit an int32. Anything else, or more than `max_ids` ids, is nullopt (never
 // cut short). The ErrorID and the echo are the caller's (DashboardLink, answers()).
 std::optional<std::vector<std::int32_t>> parse_error_ids(const Reply & reply, std::size_t max_ids);

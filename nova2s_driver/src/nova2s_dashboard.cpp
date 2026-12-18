@@ -370,6 +370,10 @@ void Nova2sDashboard::worker_loop()
       finished_ = outcome;
     }
     idle_.notify_all();
+    // Also after every request, not only when none comes for kWorkerLook: requests that keep
+    // coming must not keep the alarm numbers from being read (Codex, on #8, round 3). Still at
+    // most once a second while they are not known.
+    look_for_alarm_ids();
   }
 }
 
@@ -450,17 +454,21 @@ std::optional<int> Nova2sDashboard::lend_for_read(
       *why = reason;
       return std::nullopt;
     };
+  // A connection that is not in step is never opened anew while the arm servos. A late reply to
+  // an earlier read that has come since is skipped, first: what is judged below is the last thing
+  // before the read goes out (Codex, on #8, round 3).
+  if (link_->link.poisoned()) {
+    link_->link.skip_late_replies();
+    if (after_skip_for_test_) {after_skip_for_test_();}
+  }
+  if (!link_->link.connected() || link_->link.poisoned()) {
+    return refuse("the command port is not in step");
+  }
   if (!sample || !still_fresh(*sample)) {return refuse("no fresh feedback");}
   const auto & servo = link_->servo;
   std::string judged = why_not_lent(
     servo, link_->servo_faulted, link_->servo_stopping, *sample, config_.at_rest_below_deg_s);
   if (!judged.empty()) {return refuse(judged);}
-  // A connection that is not in step is never opened anew while the arm servos. A late reply to
-  // an earlier read that has come since is skipped.
-  if (link_->link.poisoned()) {link_->link.skip_late_replies();}
-  if (!link_->link.connected() || link_->link.poisoned()) {
-    return refuse("the command port is not in step");
-  }
   // Bounded by the servo thread's own reply timeout: the longest it may wait for the port.
   return std::max(1, std::min(config_.reply_timeout_ms, servo.reply_timeout_ms));
 }

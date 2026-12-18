@@ -882,6 +882,68 @@ TEST_F(DashboardTest, AnotherArmComponentsFaultDoesNotStopTheServoingArmsReads)
   ASSERT_EQ(arm->on_deactivate(state), CallbackReturn::SUCCESS);
 }
 
+TEST_F(DashboardTest, ACancelWhileLateRepliesAreSkippedIsSeenBeforeTheServoJ)
+{
+  // A lent read's reply was lost, so the port is out of step; the servo thread skips the late
+  // reply before its ServoJ, and the goal is cancelled while it does (Codex, on #8, round 3).
+  ASSERT_TRUE(bring_up());
+  arm = make_arm();
+  ASSERT_EQ(arm->on_configure(state), CallbackReturn::SUCCESS);
+  auto target_deg = std::make_shared<std::atomic<double>>(0.0);
+  auto armed = std::make_shared<std::atomic<bool>>(false);
+  arm->set_after_skip_for_test([target_deg, armed] {
+      if (!armed->exchange(false)) {return;}
+      *target_deg = 0.0;  // cancelled
+      std::this_thread::sleep_for(40ms);  // written by the controller manager meanwhile
+    });
+  ASSERT_EQ(arm->on_activate(state), CallbackReturn::SUCCESS);
+  run_arm([target_deg](double) {return target_deg->load();});
+  std::this_thread::sleep_for(150ms);
+  fake.knobs.io_reply_delay_ms = 80;  // later than the arm's reply_timeout_ms (40)
+  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kNoAnswer);
+  fake.knobs.io_reply_delay_ms = 0;
+  std::this_thread::sleep_for(150ms);  // the late reply has come; the port is still out of step
+  *armed = true;
+  *target_deg = 0.5;
+  ASSERT_TRUE(wait_until([&] {return !armed->load();}, 1000ms));
+  std::this_thread::sleep_for(300ms);
+  EXPECT_EQ(fake.count("ServoJ"), 0u);  // the step to 0.5 never went out
+  EXPECT_FALSE(arm_error);
+  EXPECT_EQ(arm->fault(), "");
+  stop_arm_loop();
+  ASSERT_EQ(arm->on_deactivate(state), CallbackReturn::SUCCESS);
+}
+
+TEST_F(DashboardTest, AReadIsJudgedAgainAfterLateRepliesAreSkipped)
+{
+  // The feedback goes stale while the dashboard skips a late reply before a lent read: the
+  // read is refused, not sent on the judgement from before (Codex, on #8, round 3).
+  auto armed = std::make_shared<std::atomic<bool>>(false);
+  FakeNova2s * controller = &fake;
+  dashboard->set_after_skip_for_test([armed, controller] {
+      if (!armed->exchange(false)) {return;}
+      controller->knobs.feedback_paused = true;
+      std::this_thread::sleep_for(70ms);  // longer than stale_after_ms (50)
+    });
+  ASSERT_TRUE(bring_up());
+  arm = make_arm();
+  ASSERT_EQ(arm->on_configure(state), CallbackReturn::SUCCESS);
+  ASSERT_EQ(arm->on_activate(state), CallbackReturn::SUCCESS);
+  run_arm([](double) {return 0.0;});
+  std::this_thread::sleep_for(150ms);
+  fake.knobs.io_reply_delay_ms = 80;
+  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kNoAnswer);
+  fake.knobs.io_reply_delay_ms = 0;
+  std::this_thread::sleep_for(150ms);
+  const auto di_before = fake.count("DI");
+  *armed = true;
+  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kArmServoing);
+  EXPECT_EQ(fake.count("DI"), di_before);
+  fake.knobs.feedback_paused = false;
+  stop_arm_loop();
+  (void)arm->on_error(state);
+}
+
 TEST(AtRestRule, LendsOnlyWhenNothingOfTheArmsIsUnderway)
 {
   SharedLink::Servo servo;
@@ -1030,6 +1092,23 @@ TEST_F(DashboardTest, AnAlarmSeenAgainAcrossBrokenPacketsIsANewOne)
   cycle();
   EXPECT_EQ(state_of("error_status"), 1.0);
   EXPECT_EQ(state_of("alarm_ids_known"), 0.0);
+}
+
+TEST_F(DashboardTest, RequestsThatKeepComingDoNotKeepTheAlarmNumbersFromBeingRead)
+{
+  // Reads every few milliseconds: the worker never waits kWorkerLook for nothing (Codex, on #8,
+  // round 3).
+  fake.set_alarm_ids({22});
+  fake.raise_alarm();
+  ASSERT_TRUE(bring_up());
+  bool known = false;
+  const auto until = std::chrono::steady_clock::now() + 1500ms;
+  while (!known && std::chrono::steady_clock::now() < until) {
+    EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kDone);
+    known = state_of("alarm_ids_known") == 1.0;
+  }
+  EXPECT_TRUE(known);
+  EXPECT_EQ(alarm_ids_said(), (std::vector<double>{22}));
 }
 
 TEST_F(DashboardTest, DeactivatingWaitsForTheWorkersOwnRead)

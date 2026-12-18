@@ -45,11 +45,13 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "hardware_interface/system_interface.hpp"
@@ -126,6 +128,10 @@ class Nova2sDashboard : public hardware_interface::SystemInterface
 public:
   ~Nova2sDashboard() override;
 
+  // For the tests: run on the worker, port held, right after late replies were skipped for a
+  // read while the arm servos. Set before configure only.
+  void set_after_skip_for_test(std::function<void()> f) {after_skip_for_test_ = std::move(f);}
+
   CallbackReturn on_init(const hardware_interface::HardwareInfo & info) override;
   CallbackReturn on_configure(const rclcpp_lifecycle::State & previous_state) override;
   CallbackReturn on_cleanup(const rclcpp_lifecycle::State & previous_state) override;
@@ -196,6 +202,7 @@ private:
   void end_worker();
 
   rclcpp::Logger logger_ = rclcpp::get_logger("Nova2sDashboard");
+  std::function<void()> after_skip_for_test_;
   DashboardConfig config_;
   FeedbackReader feedback_;
   std::shared_ptr<SharedLink> link_;
