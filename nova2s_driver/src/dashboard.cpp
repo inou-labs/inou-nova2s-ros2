@@ -170,6 +170,60 @@ std::optional<unsigned long long> queue_id_of(const Reply & reply)
   return id;
 }
 
+std::optional<std::vector<std::int32_t>> parse_error_ids(const Reply & reply, std::size_t max_ids)
+{
+  // parse_reply cut the braces' text at its commas; put back together, it is what came
+  // (less the spaces around the commas).
+  std::string text;
+  for (std::size_t i = 0; i < reply.values.size(); ++i) {
+    if (i > 0) {text += ',';}
+    text += reply.values[i];
+  }
+  for (char c : text) {
+    if (!(c == '[' || c == ']' || c == ',' || c == '-' || c == ' ' ||
+      std::isdigit(static_cast<unsigned char>(c))))
+    {
+      return std::nullopt;
+    }
+  }
+  std::size_t at = 0;
+  auto skip_spaces = [&] {while (at < text.size() && text[at] == ' ') {++at;}};
+  auto take = [&](char c) {
+      skip_spaces();
+      if (at < text.size() && text[at] == c) {
+        ++at;
+        return true;
+      }
+      return false;
+    };
+  std::vector<std::int32_t> ids;
+  if (!take('[')) {return std::nullopt;}
+  // One list per source, at least the controller's.
+  do {
+    if (!take('[')) {return std::nullopt;}
+    if (!take(']')) {
+      do {
+        skip_spaces();
+        const std::size_t begin = at;
+        if (at < text.size() && text[at] == '-') {++at;}
+        while (at < text.size() && std::isdigit(static_cast<unsigned char>(text[at]))) {++at;}
+        std::int32_t id = 0;
+        auto parsed = std::from_chars(text.data() + begin, text.data() + at, id);
+        if (at == begin || parsed.ec != std::errc() || parsed.ptr != text.data() + at) {
+          return std::nullopt;  // no number, or one too large for an int32
+        }
+        if (ids.size() >= max_ids) {return std::nullopt;}  // more than said: not cut short
+        ids.push_back(id);
+      } while (take(','));
+      if (!take(']')) {return std::nullopt;}
+    }
+  } while (take(','));
+  if (!take(']')) {return std::nullopt;}
+  skip_spaces();
+  if (at != text.size()) {return std::nullopt;}
+  return ids;
+}
+
 std::string explain_refusal(const std::string & said)
 {
   std::string plain;

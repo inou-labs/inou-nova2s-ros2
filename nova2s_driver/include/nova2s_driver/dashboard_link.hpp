@@ -39,6 +39,10 @@ public:
 
   bool connect(const std::string & host, std::uint16_t port, int timeout_ms, std::string * why);
   Result call(const std::string & command, int timeout_ms);
+  // Without waiting: takes what has already come and drops each whole frame that is the late
+  // reply to an unanswered command, so the link is in step again once every one has come.
+  // Stops at the first frame that answers none of them (left for the next call to judge).
+  void skip_late_replies();
   void close();
   bool connected() const {return socket_.is_open();}
   bool poisoned() const {return !unanswered_.empty();}

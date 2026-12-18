@@ -66,11 +66,15 @@ private:
   // Sends Stop() and watches 30004 until the arm is at rest. True only when Stop() was
   // accepted AND the arm was then SEEN at rest in two packets that came after the reply.
   bool stop_and_watch(const std::string & because);
+  bool stop_and_watch_once(const std::string & because);
   void end_servo_thread();
   void stop_if_commanded(const std::string & because);
   std::string judge_feedback(const FeedbackSample & sample, bool commanding) const;
   // One call on the shared command port, holding its mutex for the call only.
   DashboardLink::Result call(const std::string & command, int timeout_ms);
+  // A ServoJ, recorded for the dashboard's at-rest rule in the same hold of the mutex
+  // (shared_link.hpp, SharedLink::servo).
+  DashboardLink::Result call_servoj(const std::string & sentence);
   // The arm no longer owns the port: lets the dashboard use it again.
   void done_servoing();
   // Lets go of the shared link; closes the connection when `close` (after an error, or when it

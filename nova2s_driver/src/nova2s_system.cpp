@@ -46,6 +46,27 @@ DashboardLink::Result Nova2sSystem::call(const std::string & command, int timeou
   return link_->link.call(command, timeout_ms);
 }
 
+DashboardLink::Result Nova2sSystem::call_servoj(const std::string & sentence)
+{
+  if (!link_) {return DashboardLink::Result{};}
+  std::lock_guard<std::mutex> lock(link_->mutex);
+  // A late reply to a read the dashboard was lent the port for (and that it gave up on) may have
+  // come since: skipped, so it does not hold this ServoJ back (design 4 (g2)).
+  if (link_->link.poisoned()) {link_->link.skip_late_replies();}
+  auto & servo = link_->servo;
+  servo.any_sent = true;
+  servo.last_id_known = false;
+  servo.last_sent_at = Clock::now();
+  auto r = link_->link.call(sentence, config_.reply_timeout_ms);
+  if (r.outcome == DashboardLink::Outcome::kAnswered && r.reply.error_id == 0) {
+    if (auto id = queue_id_of(r.reply)) {
+      servo.last_sent_id = *id;
+      servo.last_id_known = true;
+    }
+  }
+  return r;
+}
+
 void Nova2sSystem::done_servoing()
 {
   if (!link_) {return;}
@@ -283,6 +304,11 @@ CallbackReturn Nova2sSystem::on_activate(const rclcpp_lifecycle::State &)
   }
   link_->servoing = true;
   link_->servo_owner = this;
+  link_->servo = SharedLink::Servo{};
+  link_->servo.period_ms = config_.servo_period_ms;
+  link_->servo.reply_timeout_ms = config_.reply_timeout_ms;
+  link_->servo_faulted = false;
+  link_->servo_stopping = false;
   link_lock.unlock();
 
   // The first command is where the arm IS, so nothing jumps when a controller starts.
@@ -462,6 +488,8 @@ void Nova2sSystem::raise_fault(const std::string & why, bool send_stop)
       RCLCPP_ERROR(logger_, "%s%s", why.c_str(), send_stop ? "; stopping the arm" : "");
     }
   }
+  // Nothing more is lent to the dashboard's reads (at once, without the port's mutex).
+  if (link_) {link_->servo_faulted = true;}
   wake_.notify_all();
 }
 
@@ -480,6 +508,21 @@ void Nova2sSystem::stop_if_commanded(const std::string & because)
 }
 
 bool Nova2sSystem::stop_and_watch(const std::string & because)
+{
+  // Nothing is lent to the dashboard's reads while stopping, nor after a stop not confirmed.
+  if (link_) {link_->servo_stopping = true;}
+  const bool stopped = stop_and_watch_once(because);
+  if (stopped && link_) {
+    // Stop() took the queue away and the arm was seen at rest: nothing of ours is queued (as
+    // the servo loop's resume assumes).
+    std::lock_guard<std::mutex> lock(link_->mutex);
+    link_->servo.any_sent = false;
+    link_->servo_stopping = false;
+  }
+  return stopped;
+}
+
+bool Nova2sSystem::stop_and_watch_once(const std::string & because)
 {
   const auto began = Clock::now();
   auto r = call("Stop()", config_.stop_timeout_ms);
@@ -646,7 +689,7 @@ void Nova2sSystem::servo_loop()
     const std::string sentence = servoj_command(
       command, decision.t_s, config_.servo_aheadtime, config_.servo_gain);
     previous_send = Clock::now();
-    auto r = call(sentence, config_.reply_timeout_ms);
+    auto r = call_servoj(sentence);
     switch (r.outcome) {
       case DashboardLink::Outcome::kAnswered: {
           if (r.reply.error_id != 0) {

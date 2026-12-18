@@ -95,6 +95,12 @@ void FakeNova2s::raise_alarm()
   qd_.fill(0.0);
 }
 
+void FakeNova2s::clear_alarm()
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  alarm_ = false;
+}
+
 void FakeNova2s::move_by_itself(const std::array<double, 6> & target, double t_s)
 {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -112,6 +118,18 @@ void FakeNova2s::set_input(int terminal, bool on)
 {
   std::lock_guard<std::mutex> lock(mutex_);
   inputs_.at(static_cast<std::size_t>(terminal)) = on;
+}
+
+void FakeNova2s::set_alarm_ids(const std::vector<int> & ids)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  alarm_ids_ = ids;
+}
+
+void FakeNova2s::set_error_id_reply(const std::string & inner)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  error_id_reply_ = inner;
 }
 
 bool FakeNova2s::output(int terminal) const
@@ -178,6 +196,9 @@ void FakeNova2s::serve_dashboard(int fd)
       if (sentence.rfind("ServoJ(", 0) == 0) {delay_ms = knobs.servoj_reply_delay_ms;}
       if (sentence == "Stop()") {delay_ms = knobs.stop_reply_delay_ms;}
       if (sentence == "ClearError()") {delay_ms = knobs.clear_reply_delay_ms;}
+      if (sentence.rfind("DI(", 0) == 0 || sentence.rfind("GetDO(", 0) == 0) {
+        delay_ms = knobs.io_reply_delay_ms;
+      }
       std::string text = answer(sentence, &reply);
       if (!reply) {continue;}
       if (delay_ms > 0) {
@@ -239,6 +260,24 @@ std::string FakeNova2s::answer(const std::string & sentence, bool * reply)
       return "";
     }
     return "0,{},ClearError();";
+  }
+  if (sentence == "GetErrorID()") {
+    if (knobs.swallow_error_id) {
+      *reply = false;
+      return "";
+    }
+    // As V4 answers: the controller's list, then one list for each of the six servos.
+    std::string inner = error_id_reply_;
+    if (inner.empty()) {
+      inner = "[[";
+      if (alarm_) {
+        for (std::size_t i = 0; i < alarm_ids_.size(); ++i) {
+          inner += (i ? "," : "") + std::to_string(alarm_ids_[i]);
+        }
+      }
+      inner += "],[],[],[],[],[],[]]";
+    }
+    return "0,{" + inner + "},GetErrorID();";
   }
   auto terminal_of = [&](const std::string & s, std::size_t at) -> int {
       auto n = parse_number(s.substr(at, s.find_first_of(",)", at) - at));

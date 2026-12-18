@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <limits>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -39,15 +40,27 @@ const std::vector<std::string> kCommands = {
   "request_kind", "request_terminal", "request_value", "request_seq"};
 enum Command : std::size_t {kCmdKind, kCmdTerminal, kCmdValue, kCmdSeq};
 
+// The most alarm numbers the hardware says (Nova2sDashboard's kMaxAlarmIds): alarm_id_1..32.
+constexpr std::size_t kMaxAlarmIds = 32;
+
 // State interfaces, in the order claimed.
-const std::vector<std::string> kStates = {
-  "robot_mode", "enable_status", "running_status", "error_status", "collision_state",
-  "safety_state", "feedback_age_ms", "request_done", "request_result", "request_value",
-  "request_error_id", "request_busy"};
+std::vector<std::string> state_names()
+{
+  std::vector<std::string> names = {
+    "robot_mode", "enable_status", "running_status", "error_status", "collision_state",
+    "safety_state", "feedback_age_ms", "request_done", "request_result", "request_value",
+    "request_error_id", "request_busy", "alarm_ids_known", "alarm_id_count"};
+  for (std::size_t i = 0; i < kMaxAlarmIds; ++i) {
+    names.push_back("alarm_id_" + std::to_string(i + 1));
+  }
+  return names;
+}
+const std::vector<std::string> kStates = state_names();
 enum State : std::size_t
 {
   kRobotMode, kEnableStatus, kRunningStatus, kErrorStatus, kCollisionState, kSafetyState,
-  kFeedbackAgeMs, kDone, kResult, kValue, kErrorId, kBusy
+  kFeedbackAgeMs, kDone, kResult, kValue, kErrorId, kBusy, kAlarmIdsKnown, kAlarmIdCount,
+  kAlarmId1  // .. kAlarmId1 + kMaxAlarmIds - 1
 };
 
 bool bit_low(std::uint8_t raw, int bit) {return (raw & (1u << bit)) == 0;}
@@ -60,7 +73,7 @@ std::string meaning_of(std::uint8_t code)
     case DashboardResult::DONE: return "done";
     case DashboardResult::BUSY: return "another request had not finished; this one was not sent";
     case DashboardResult::INVALID: return "invalid: unknown kind, terminal outside the cell's, or a level not 0/1";
-    case DashboardResult::ARM_SERVOING: return "the arm hardware is active (servoing); deactivate it first";
+    case DashboardResult::ARM_SERVOING: return "the arm hardware is active (servoing); deactivate it first (a read goes through only while the arm is at rest with nothing of its own queued)";
     case DashboardResult::PORT_UNUSABLE: return "the command port could not be opened; the next request tries again";
     case DashboardResult::NO_FEEDBACK: return "no fresh 30004 packet";
     case DashboardResult::WRONG_STATE: return "not in the state this changes (enable from DISABLED, disable from ENABLE, clear in an alarm)";
@@ -178,6 +191,10 @@ CallbackReturn DashboardController::on_configure(const rclcpp_lifecycle::State &
     "~/safety_state", rclcpp::SystemDefaultsQoS());
   safety_ = std::make_unique<realtime_tools::RealtimePublisher<nova2s_msgs::msg::SafetyState>>(
     safety_publisher_);
+  // Room for every alarm number once, so update() does not allocate for them.
+  safety_->lock();
+  safety_->msg_.alarm_ids.reserve(kMaxAlarmIds);
+  safety_->unlock();
   return CallbackReturn::SUCCESS;
 }
 
@@ -343,6 +360,28 @@ controller_interface::return_type DashboardController::update(
       m.moving = m.readable && bit_low(raw, 4);
       m.system_emergency_stop = m.readable && bit_low(raw, 5);
       m.user_emergency_stop = m.readable && bit_low(raw, 6);
+      // Only with an alarm, and only when the hardware read them for it: every number whole,
+      // in int32, and as many as it says. Anything else says nothing.
+      m.alarm_ids.clear();
+      m.alarm_ids_known = false;
+      const double count = state(kAlarmIdCount);
+      if (m.alarm && state(kAlarmIdsKnown) == 1.0 && std::isfinite(count) && count >= 0.0 &&
+        count <= static_cast<double>(kMaxAlarmIds) && std::floor(count) == count)
+      {
+        bool whole = true;
+        for (std::size_t i = 0; i < static_cast<std::size_t>(count); ++i) {
+          const double id = state(kAlarmId1 + i);
+          if (!std::isfinite(id) || std::floor(id) != id || id < -2147483648.0 ||
+            id > 2147483647.0)
+          {
+            whole = false;
+            break;
+          }
+          m.alarm_ids.push_back(static_cast<std::int32_t>(id));
+        }
+        m.alarm_ids_known = whole;
+        if (!whole) {m.alarm_ids.clear();}
+      }
       safety_->unlockAndPublish();
       last_published_ = time;
       published_once_ = true;

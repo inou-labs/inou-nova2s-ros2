@@ -48,6 +48,8 @@ public:
     std::atomic<int> silence_after_clear_ms{-1};  // 30004 goes quiet this long after ClearError()
     std::atomic<int> clear_reply_delay_ms{0};
     std::atomic<int> clear_motion_ms{1000};       // how long the motion clear_starts_motion runs
+    std::atomic<int> io_reply_delay_ms{0};        // DI() / GetDO() answered this late
+    std::atomic<bool> swallow_error_id{false};    // never answer GetErrorID()
   };
 
   explicit FakeNova2s(std::uint16_t dashboard_port = 0, std::uint16_t feedback_port = 0);
@@ -60,9 +62,15 @@ public:
   std::array<double, 6> q_deg() const;
   void set_mode(std::uint64_t mode);   // e.g. 4 (DISABLED); 0 = the fake decides (5 or 7)
   void raise_alarm();                  // ErrorStatus 1, mode 9, the queue dropped
+  void clear_alarm();                  // cleared at the pendant
   void move_by_itself(const std::array<double, 6> & target_deg, double t_s);  // a pendant jog
   void set_enabled(bool enabled);      // the pendant's enable switch (mode 5 / 4)
   void set_input(int terminal, bool on);
+  // What GetErrorID() says while the alarm is raised: the controller's list (the six servos'
+  // lists stay empty). Default {22}.
+  void set_alarm_ids(const std::vector<int> & ids);
+  // GetErrorID()'s text between the braces, whatever the alarm; "" goes back to the above.
+  void set_error_id_reply(const std::string & inner);
   bool output(int terminal) const;
 
   std::vector<std::string> sentences() const;
@@ -111,6 +119,8 @@ private:
   std::chrono::steady_clock::time_point silent_from_ = std::chrono::steady_clock::time_point::max();
   std::array<bool, 17> outputs_{};  // 1-based
   std::array<bool, 17> inputs_{};
+  std::vector<int> alarm_ids_{22};
+  std::string error_id_reply_;
   int servoj_answered_ = 0;
   std::vector<std::string> sentences_;
   std::vector<int> feedback_clients_;

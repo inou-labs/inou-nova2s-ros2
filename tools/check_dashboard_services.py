@@ -88,6 +88,9 @@ def main():
                   f"readable={s.readable} protective_stop={s.protective_stop}")
             if not (s.fresh and s.readable and not s.protective_stop and s.robot_mode == 5):
                 node.failures.append("safety_state did not say a fresh, enabled, unstopped arm")
+            # No alarm: no numbers claimed.
+            if s.alarm_ids_known or list(s.alarm_ids):
+                node.failures.append("safety_state claimed alarm numbers without an alarm")
 
         # The arm starts inactive: the dashboard may speak.
         node.expect("disable", node.power("disable"), DashboardResult.DONE)
@@ -110,15 +113,23 @@ def main():
                     node.call(ReadSignal, CONTROLLER + "/read_input", ReadSignal.Request(terminal=9)).result,
                     DashboardResult.INVALID)
 
-        # The arm servoing: the dashboard sends nothing.
+        # The arm servoing: the dashboard sends nothing but a read, and that only while the arm is
+        # at rest with nothing of its own queued (no controller claims the arm here, so it is).
         ok = node.arm(True)
         print(f"{'ok  ' if ok else 'FAIL'} activating the enabled arm: {ok}")
         if not ok:
             node.failures.append("the enabled arm did not activate")
         node.expect("disable while servoing", node.power("disable"), DashboardResult.ARM_SERVOING)
-        node.expect("read_input while servoing",
-                    node.call(ReadSignal, CONTROLLER + "/read_input", ReadSignal.Request(terminal=1)).result,
+        node.expect("set_output while servoing",
+                    node.call(SetOutput, CONTROLLER + "/set_output", SetOutput.Request(terminal=2, level=False)).result,
                     DashboardResult.ARM_SERVOING)
+        node.expect("read_input while servoing, at rest",
+                    node.call(ReadSignal, CONTROLLER + "/read_input", ReadSignal.Request(terminal=1)).result,
+                    DashboardResult.DONE)
+        r = node.call(ReadSignal, CONTROLLER + "/read_output", ReadSignal.Request(terminal=2)).result
+        node.expect("read_output while servoing, at rest", r, DashboardResult.DONE)
+        if r.value != 1.0:
+            node.failures.append("read_output 2 while servoing did not read 1")
         ok = node.arm(False)
         print(f"{'ok  ' if ok else 'FAIL'} deactivating the arm: {ok}")
         if not ok:

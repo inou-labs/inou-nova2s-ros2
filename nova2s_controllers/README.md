@@ -37,8 +37,11 @@
 | `~/read_output` | `ReadSignal` | デジタル出力を読む（`value` が 0 か 1） |
 | `~/read_input` | `ReadSignal` | デジタル入力を読む（`value` が 0 か 1） |
 
-- 腕のハードウェアが active（servo 中）の間は、どれも `ARM_SERVOING` で断る。電源とアラーム解除は、腕を
-  inactive にしてから。
+- 腕のハードウェアが active（servo 中）の間は、読み（`~/read_input`・`~/read_output`）のほかは `ARM_SERVOING` で断る。
+  電源・アラーム解除・出力は、腕を inactive にしてから。
+  - 読みは、腕が静止していて腕の ServoJ が残っていないときだけ通る（ハードウェアの静止中の読みの規則、
+    設計書 §4 (g2)）。動いている・送ったばかり・キューに残っているときは `ARM_SERVOING`。
+  - 通った読みの応答を待つのは、腕の `reply_timeout_ms`（雛形で 40 ms）まで。その間、腕の ServoJ は待たされる。
 - 要求は1つずつ。前の要求が終わる前の要求は `BUSY` で断る（待たせない）。
 - 答えが `answer_timeout_s` の内に来なければ `NOT_ANSWERED_BY_HARDWARE`。送られたかどうかは分からない。
 - 電源の確かめが時間切れなら `NOT_REACHED`、解除してもアラームが残れば `STILL_IN_ALARM`。どちらも失敗と答えるだけ
@@ -48,6 +51,11 @@
 
 `~/safety_state`（`nova2s_msgs/msg/SafetyState`）：30004 のモード・有効・動作中・アラーム・衝突と、
 オフセット 1420 の安全状態（アクティブロー。0 は読めない、とする。**実機で未確認**）。
+
+アラーム番号：`alarm_ids_known` が true のときだけ、`alarm_ids` に `GetErrorID()` の番号を応答の順で出す（制御器の分、
+続いて各関節のサーボの分。重複も残す）。`alarm` が false なら、`alarm_ids_known` は false で `alarm_ids` は空。
+ハードウェアの状態インタフェース（`alarm_ids_known`・`alarm_id_count`・`alarm_id_1`〜`alarm_id_32`）が欠けた・整数でない
+ときも false にする。番号の意味（Dobot のアラーム表）は使う側が引く。**実機の応答の形は未確認**（文書 V4 の形に合わせた）。
 
 ## 端から端までの確かめ（機械なし）
 

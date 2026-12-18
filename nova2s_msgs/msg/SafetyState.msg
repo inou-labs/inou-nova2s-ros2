@@ -22,3 +22,12 @@ bool not_stopped
 bool moving
 bool system_emergency_stop
 bool user_emergency_stop
+# The alarm numbers, from GetErrorID() on 29999, read by the dashboard hardware during THIS
+# alarm (after it began and after the last ClearError() the dashboard sent).
+# alarm_ids_known false: nothing was read for this alarm (not yet, a lost or unreadable reply,
+# more than 32 ids, or the port could not be lent), or there is no alarm (`alarm` false; then
+# alarm_ids is empty too). Never a guess.
+bool alarm_ids_known
+# Every id in the reply, in its order (the controller's list first, then each joint servo's),
+# duplicates kept. Empty unless alarm_ids_known. Look them up in Dobot's alarm tables.
+int32[] alarm_ids

@@ -87,3 +87,72 @@ TEST(Numbers, AreReadWithoutTheLocale)
   EXPECT_FALSE(parse_number("nan"));
   EXPECT_FALSE(parse_number(""));
 }
+
+namespace
+{
+std::optional<std::vector<std::int32_t>> ids_in(const std::string & raw, std::size_t max = 32)
+{
+  std::string why;
+  auto r = parse_reply(raw, &why);
+  if (!r) {return std::nullopt;}
+  return parse_error_ids(*r, max);
+}
+}  // namespace
+
+TEST(ErrorIds, ReadsEveryIdFlatInTheRepliesOrder)
+{
+  // The controller's list first, then each servo's; duplicates kept.
+  auto ids = ids_in("0,{[[22,7],[],[-3],[],[],[],[22]]},GetErrorID();");
+  ASSERT_TRUE(ids);
+  EXPECT_EQ(*ids, (std::vector<std::int32_t>{22, 7, -3, 22}));
+  // As V4's document writes it, with spaces.
+  ids = ids_in("0,{[[22, 7], [], [], [], [], [], [1]]},GetErrorID();");
+  ASSERT_TRUE(ids);
+  EXPECT_EQ(*ids, (std::vector<std::int32_t>{22, 7, 1}));
+}
+
+TEST(ErrorIds, NoAlarmIsAnEmptyListNotNothing)
+{
+  auto ids = ids_in("0,{[[],[],[],[],[],[],[]]},GetErrorID();");
+  ASSERT_TRUE(ids);
+  EXPECT_TRUE(ids->empty());
+}
+
+TEST(ErrorIds, AnythingElseIsNotRead)
+{
+  for (const char * raw : {
+      "0,{},GetErrorID();",                           // nothing
+      "0,{[22],[1]},GetErrorID();",                   // no outer list
+      "0,{[[22],[1]},GetErrorID();",                  // unclosed
+      "0,{[[22],[1]]]},GetErrorID();",                // closed twice
+      "0,{[[[22]]]},GetErrorID();",                   // one level too deep
+      "0,{[[22,]]},GetErrorID();",                    // an empty id
+      "0,{[[2-2]]},GetErrorID();",                    // not a number
+      "0,{[[22.5]]},GetErrorID();",                   // not an integer
+      "0,{[[0x16]]},GetErrorID();",                   // not decimal
+      "0,{[[22]] [[1]]},GetErrorID();",               // something after it
+      "0,{[]},GetErrorID();",                         // no source at all
+      "0,{[[2147483648]]},GetErrorID();",             // beyond int32
+    })
+  {
+    EXPECT_FALSE(ids_in(raw)) << raw;
+  }
+  EXPECT_TRUE(ids_in("0,{[[-2147483648,2147483647]]},GetErrorID();"));
+}
+
+TEST(ErrorIds, MoreThanTheMostIsNotKnownNeverCutShort)
+{
+  std::string list;
+  for (int i = 0; i < 33; ++i) {list += (i ? "," : "") + std::to_string(i);}
+  EXPECT_FALSE(ids_in("0,{[[" + list + "],[],[],[],[],[],[]]},GetErrorID();"));
+  // 32 split across the controller and a servo is still 32.
+  std::string a, b;
+  for (int i = 0; i < 16; ++i) {
+    a += (i ? "," : "") + std::to_string(i);
+    b += (i ? "," : "") + std::to_string(i + 100);
+  }
+  auto ids = ids_in("0,{[[" + a + "],[" + b + "],[],[],[],[],[]]},GetErrorID();");
+  ASSERT_TRUE(ids);
+  EXPECT_EQ(ids->size(), 32u);
+  EXPECT_FALSE(ids_in("0,{[[" + a + "],[" + b + ",1],[],[],[],[],[]]},GetErrorID();"));
+}

@@ -12,10 +12,14 @@
 //   (its command, and watching 30004 for what it changed), so a request and the arm's
 //   activation never interleave.
 // - `servoing` is true from the arm's activation until it has stopped after deactivation.
-//   While it is true the servo thread owns the port, and the dashboard refuses every request.
+//   While it is true the servo thread owns the port, and the dashboard refuses every request
+//   but one kind: a READ (DI, GetDO, GetErrorID), and only by the at-rest rule (`servo` below,
+//   docs/nova2s-driver-design.md 4 (g2)).
 #ifndef NOVA2S_DRIVER__SHARED_LINK_HPP_
 #define NOVA2S_DRIVER__SHARED_LINK_HPP_
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -34,6 +38,23 @@ struct SharedLink
   // Which arm component servos: only it may say it has stopped. Another arm on the same
   // controller is not activated while one servos (Codex, on #2). Guarded by mutex.
   const void * servo_owner = nullptr;
+
+  // What the servoing arm has sent, for the at-rest rule (the dashboard's reads while it
+  // servos). Written by the arm with `mutex` held, in the same hold as the ServoJ it records,
+  // so whoever holds `mutex` sees every ServoJ that has gone out. Guarded by mutex.
+  struct Servo
+  {
+    int period_ms = 0;          // the arm's servo_period_ms
+    int reply_timeout_ms = 0;   // the arm's reply_timeout_ms: the longest a read may make it wait
+    bool any_sent = false;      // a ServoJ went out since the activation (or since a confirmed Stop())
+    bool last_id_known = false; // and the controller's reply gave its queue id
+    std::uint64_t last_sent_id = 0;
+    std::chrono::steady_clock::time_point last_sent_at{};  // when the last one went out
+  } servo;
+  // Set by the arm WITHOUT `mutex` (its read() never waits on the port): it has faulted, or it
+  // is stopping the arm. Nothing is lent while either is set. Cleared at its activation.
+  std::atomic<bool> servo_faulted{false};
+  std::atomic<bool> servo_stopping{false};
 };
 
 // The link for host:port, made on first use and gone when the last holder lets go

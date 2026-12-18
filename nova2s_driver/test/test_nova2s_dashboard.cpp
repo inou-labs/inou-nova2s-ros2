@@ -2,9 +2,12 @@
 // command port shared with the arm (Nova2sSystem).
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -72,6 +75,7 @@ protected:
 
   void TearDown() override
   {
+    stop_arm_loop();
     arm.reset();
     dashboard.reset();
     // Never, by any path.
@@ -148,6 +152,55 @@ protected:
     return a;
   }
 
+  // The controller manager's loop for the arm, on a thread of its own, at 125 Hz: joint1 at
+  // `joint1_deg(t)` (t in seconds since start), the others at 0. Stops at the first ERROR.
+  void run_arm(std::function<double(double)> joint1_deg)
+  {
+    arm_states = arm->export_state_interfaces();
+    arm_commands = arm->export_command_interfaces();
+    arm_running = true;
+    arm_loop = std::thread([this, joint1_deg] {
+        rclcpp::Time time(0, 0, RCL_STEADY_TIME);
+        rclcpp::Duration period(0, 8000000);
+        const auto began = std::chrono::steady_clock::now();
+        auto next = began;
+        while (arm_running) {
+          if (arm->read(time, period) != return_type::OK) {arm_error = true; return;}
+          const double t =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+          (void)arm_commands[0].set_value(joint1_deg(t) * M_PI / 180.0);
+          if (arm->write(time, period) != return_type::OK) {arm_error = true; return;}
+          next += 8ms;
+          std::this_thread::sleep_until(next);
+        }
+      });
+  }
+
+  void stop_arm_loop()
+  {
+    arm_running = false;
+    if (arm_loop.joinable()) {arm_loop.join();}
+  }
+
+  bool wait_until(const std::function<bool()> & what, std::chrono::milliseconds within)
+  {
+    const auto until = std::chrono::steady_clock::now() + within;
+    while (std::chrono::steady_clock::now() < until) {
+      cycle();
+      if (what()) {return true;}
+      std::this_thread::sleep_for(8ms);
+    }
+    return false;
+  }
+
+  std::vector<double> alarm_ids_said()
+  {
+    std::vector<double> out;
+    const double n = state_of("alarm_id_count");
+    for (int i = 1; i <= n; ++i) {out.push_back(state_of("alarm_id_" + std::to_string(i)));}
+    return out;
+  }
+
   FakeNova2s fake;
   std::unique_ptr<Nova2sDashboard> dashboard;
   std::unique_ptr<Nova2sSystem> arm;
@@ -155,6 +208,11 @@ protected:
   std::vector<hardware_interface::CommandInterface> commands;
   rclcpp_lifecycle::State state;
   double seq = 0.0;
+  std::vector<hardware_interface::StateInterface> arm_states;
+  std::vector<hardware_interface::CommandInterface> arm_commands;
+  std::thread arm_loop;
+  std::atomic<bool> arm_running{false};
+  std::atomic<bool> arm_error{false};
 };
 }  // namespace
 
@@ -494,9 +552,10 @@ TEST_F(DashboardTest, SharesTheOneCommandPortWithTheArmAndSendsNothingWhileItSer
   ASSERT_EQ(arm->on_configure(state), CallbackReturn::SUCCESS);
   ASSERT_EQ(arm->on_activate(state), CallbackReturn::SUCCESS);
   EXPECT_EQ(ask(RequestKind::kDisable).result, RequestResult::kArmServoing);
-  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kArmServoing);
+  EXPECT_EQ(ask(RequestKind::kSetOutput, 1, 1.0).result, RequestResult::kArmServoing);
   EXPECT_EQ(fake.count("DisableRobot"), 0u);
-  EXPECT_EQ(fake.count("DI"), 0u);
+  EXPECT_EQ(fake.count("DOInstant"), 0u);
+  // Reads alone may go through, by the at-rest rule (ReadsWhileTheArmServosAtRest below).
 
   ASSERT_EQ(arm->on_deactivate(state), CallbackReturn::SUCCESS);
   EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kDone);
@@ -608,4 +667,260 @@ TEST(DashboardConfig, HasNoDefaultForTheTerminalCounts)
   std::string why;
   EXPECT_FALSE(parse_dashboard_config(dashboard_description(params), &why));
   EXPECT_NE(why.find("outputs"), std::string::npos) << why;
+}
+
+// --- Reads while the arm servos: the at-rest rule (design 4 (g2)) ---
+
+TEST_F(DashboardTest, ReadsWhileTheArmServosAtRest)
+{
+  fake.set_input(2, true);
+  ASSERT_TRUE(bring_up());
+  arm = make_arm();
+  ASSERT_EQ(arm->on_configure(state), CallbackReturn::SUCCESS);
+  ASSERT_EQ(arm->on_activate(state), CallbackReturn::SUCCESS);
+  run_arm([](double) {return 0.0;});  // held where it is
+  std::this_thread::sleep_for(200ms);
+  auto a = ask(RequestKind::kReadInput, 2);
+  EXPECT_EQ(a.result, RequestResult::kDone);
+  EXPECT_EQ(a.value, 1.0);
+  EXPECT_EQ(ask(RequestKind::kReadOutput, 3).result, RequestResult::kDone);
+  // Nothing else goes out, and the arm goes on servoing.
+  EXPECT_EQ(ask(RequestKind::kSetOutput, 3, 1.0).result, RequestResult::kArmServoing);
+  EXPECT_EQ(ask(RequestKind::kDisable).result, RequestResult::kArmServoing);
+  EXPECT_EQ(ask(RequestKind::kClearError).result, RequestResult::kArmServoing);
+  std::this_thread::sleep_for(100ms);
+  EXPECT_FALSE(arm_error);
+  EXPECT_EQ(arm->fault(), "");
+  EXPECT_EQ(fake.count("Stop"), 0u);
+  EXPECT_EQ(fake.count("ServoJ"), 0u);  // a hold sends nothing
+  EXPECT_EQ(fake.count("DOInstant"), 0u);
+  stop_arm_loop();
+  ASSERT_EQ(arm->on_deactivate(state), CallbackReturn::SUCCESS);
+}
+
+TEST_F(DashboardTest, ReadsOnceTheArmsOwnMotionIsOverAndThenMovesOn)
+{
+  ASSERT_TRUE(bring_up());
+  arm = make_arm();
+  ASSERT_EQ(arm->on_configure(state), CallbackReturn::SUCCESS);
+  ASSERT_EQ(arm->on_activate(state), CallbackReturn::SUCCESS);
+  std::atomic<double> go_to_deg{0.0};
+  // 20 deg/s to 2 degrees, held, then on to wherever go_to_deg says (20 deg/s again).
+  auto went_at_s = std::make_shared<std::atomic<double>>(-1.0);
+  run_arm([&go_to_deg, went_at_s](double t) {
+      const double target = go_to_deg;
+      if (target == 0.0) {return std::min(2.0, 20.0 * t);}
+      if (*went_at_s < 0.0) {*went_at_s = t;}
+      return std::min(target, 2.0 + 20.0 * (t - *went_at_s));
+    });
+  ASSERT_TRUE(wait_until([&] {return !fake.running() && fake.count("ServoJ") > 0;}, 2000ms));
+  std::this_thread::sleep_for(150ms);  // two servo periods, and more
+  const auto servoj_before = fake.count("ServoJ");
+  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kDone);
+  EXPECT_EQ(fake.count("ServoJ"), servoj_before);
+  EXPECT_EQ(fake.count("Stop"), 0u);
+  // The arm moves on after the read as before it.
+  go_to_deg = 4.0;
+  ASSERT_TRUE(wait_until([&] {return fake.q_deg()[0] > 3.99;}, 2000ms));
+  EXPECT_FALSE(arm_error);
+  EXPECT_EQ(arm->fault(), "");
+  stop_arm_loop();
+  ASSERT_EQ(arm->on_deactivate(state), CallbackReturn::SUCCESS);
+}
+
+TEST_F(DashboardTest, RefusesAReadWhileTheArmMovesAndSendsNothing)
+{
+  ASSERT_TRUE(bring_up());
+  arm = make_arm();
+  ASSERT_EQ(arm->on_configure(state), CallbackReturn::SUCCESS);
+  ASSERT_EQ(arm->on_activate(state), CallbackReturn::SUCCESS);
+  run_arm([](double t) {return std::min(20.0, 20.0 * t);});  // a second's motion
+  ASSERT_TRUE(wait_until([&] {return fake.running();}, 1000ms));
+  std::this_thread::sleep_for(100ms);
+  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kArmServoing);
+  EXPECT_EQ(ask(RequestKind::kReadOutput, 1).result, RequestResult::kArmServoing);
+  EXPECT_EQ(fake.count("DI"), 0u);
+  EXPECT_EQ(fake.count("GetDO"), 0u);
+  EXPECT_FALSE(arm_error);
+  stop_arm_loop();
+  ASSERT_EQ(arm->on_deactivate(state), CallbackReturn::SUCCESS);
+}
+
+TEST_F(DashboardTest, AReadsLostReplyWhileTheArmServosDoesNotHoldItsNextMotionBack)
+{
+  ASSERT_TRUE(bring_up());
+  arm = make_arm();
+  ASSERT_EQ(arm->on_configure(state), CallbackReturn::SUCCESS);
+  ASSERT_EQ(arm->on_activate(state), CallbackReturn::SUCCESS);
+  std::atomic<double> target_deg{0.0};
+  run_arm([&target_deg](double) {return target_deg.load();});
+  std::this_thread::sleep_for(150ms);
+  // Answered later than the arm's reply_timeout_ms (40), which bounds a lent read.
+  fake.knobs.io_reply_delay_ms = 80;
+  const auto began = std::chrono::steady_clock::now();
+  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kNoAnswer);
+  EXPECT_LT(std::chrono::steady_clock::now() - began, 150ms);  // let go after 40 ms, not 200
+  fake.knobs.io_reply_delay_ms = 0;
+  std::this_thread::sleep_for(150ms);  // the late reply has come
+  // Ramped 1 degree, within the step limit: it goes out as ever, and nothing faults.
+  target_deg = 0.5;
+  std::this_thread::sleep_for(60ms);
+  target_deg = 1.0;
+  ASSERT_TRUE(wait_until([&] {return fake.q_deg()[0] > 0.99;}, 2000ms));
+  EXPECT_FALSE(arm_error);
+  EXPECT_EQ(arm->fault(), "");
+  EXPECT_EQ(fake.count("Stop"), 0u);
+  stop_arm_loop();
+  ASSERT_EQ(arm->on_deactivate(state), CallbackReturn::SUCCESS);
+}
+
+TEST(AtRestRule, LendsOnlyWhenNothingOfTheArmsIsUnderway)
+{
+  SharedLink::Servo servo;
+  servo.period_ms = 40;
+  servo.reply_timeout_ms = 40;
+  FeedbackSample s;
+  s.received_at = std::chrono::steady_clock::now();
+  s.feedback.running_status = 0;
+  s.feedback.qd_actual_deg_s.fill(0.1);
+  const double below = 0.5;
+  // Nothing sent since the activation, the arm at rest.
+  EXPECT_EQ(why_not_lent(servo, false, false, s, below), "");
+  EXPECT_NE(why_not_lent(servo, true, false, s, below), "");   // faulted
+  EXPECT_NE(why_not_lent(servo, false, true, s, below), "");   // stopping
+  // A ServoJ sent: two servo periods before the packet, its id run.
+  servo.any_sent = true;
+  servo.last_id_known = true;
+  servo.last_sent_id = 107;
+  servo.last_sent_at = s.received_at - 80ms;
+  s.feedback.current_command_id = 107;
+  EXPECT_EQ(why_not_lent(servo, false, false, s, below), "");
+  s.feedback.current_command_id = 108;  // something after it runs: none of ours queued
+  EXPECT_EQ(why_not_lent(servo, false, false, s, below), "");
+  servo.last_sent_at = s.received_at - 79ms;  // less than two periods
+  EXPECT_NE(why_not_lent(servo, false, false, s, below), "");
+  servo.last_sent_at = s.received_at - 200ms;
+  s.feedback.current_command_id = 106;  // ours still queued
+  EXPECT_NE(why_not_lent(servo, false, false, s, below), "");
+  s.feedback.current_command_id = 107;
+  servo.last_id_known = false;  // its reply's id not read
+  EXPECT_NE(why_not_lent(servo, false, false, s, below), "");
+  servo.last_id_known = true;
+  s.feedback.running_status = 1;  // running
+  EXPECT_NE(why_not_lent(servo, false, false, s, below), "");
+  s.feedback.running_status = 0;
+  s.feedback.qd_actual_deg_s[3] = -0.5;  // a joint not slower than at_rest_below_deg_s
+  EXPECT_NE(why_not_lent(servo, false, false, s, below), "");
+}
+
+// --- Alarm numbers (GetErrorID) ---
+
+TEST_F(DashboardTest, NoAlarmNoNumbersAndNothingAsked)
+{
+  ASSERT_TRUE(bring_up());
+  std::this_thread::sleep_for(300ms);
+  cycle();
+  EXPECT_EQ(state_of("alarm_ids_known"), 0.0);
+  EXPECT_EQ(state_of("alarm_id_count"), 0.0);
+  EXPECT_TRUE(std::isnan(state_of("alarm_id_1")));
+  EXPECT_EQ(fake.count("GetErrorID"), 0u);
+}
+
+TEST_F(DashboardTest, ReadsTheAlarmNumbersOnceItSeesAnAlarm)
+{
+  fake.set_alarm_ids({22, 7, 22});
+  ASSERT_TRUE(bring_up());
+  std::this_thread::sleep_for(150ms);
+  fake.raise_alarm();
+  ASSERT_TRUE(wait_until([&] {return state_of("alarm_ids_known") == 1.0;}, 1000ms));
+  EXPECT_EQ(alarm_ids_said(), (std::vector<double>{22, 7, 22}));
+  // Once: known, it is not asked again.
+  std::this_thread::sleep_for(1300ms);
+  EXPECT_EQ(fake.count("GetErrorID"), 1u);
+  EXPECT_EQ(fake.count("ClearError"), 0u);  // reading is all it does
+}
+
+TEST_F(DashboardTest, AClearReadsTheNumbersBackAndAClearedAlarmSaysNone)
+{
+  fake.set_alarm_ids({22});
+  fake.raise_alarm();
+  fake.knobs.clear_leaves_alarm = true;
+  ASSERT_TRUE(bring_up());
+  ASSERT_TRUE(wait_until([&] {return state_of("alarm_ids_known") == 1.0;}, 1000ms));
+  EXPECT_EQ(alarm_ids_said(), (std::vector<double>{22}));
+  const auto asked = fake.count("GetErrorID");
+  fake.set_alarm_ids({31, 5});  // what is left after the clear
+  EXPECT_EQ(ask(RequestKind::kClearError).result, RequestResult::kStillInAlarm);
+  EXPECT_EQ(fake.count("GetErrorID"), asked + 1);  // read back with the request, not later
+  cycle();
+  EXPECT_EQ(state_of("alarm_ids_known"), 1.0);
+  EXPECT_EQ(alarm_ids_said(), (std::vector<double>{31, 5}));
+
+  fake.knobs.clear_leaves_alarm = false;
+  EXPECT_EQ(ask(RequestKind::kClearError).result, RequestResult::kDone);
+  cycle();
+  EXPECT_EQ(state_of("alarm_ids_known"), 0.0);
+  EXPECT_EQ(state_of("alarm_id_count"), 0.0);
+}
+
+TEST_F(DashboardTest, NumbersOfAnEarlierAlarmAreNotSaidForTheNext)
+{
+  fake.set_alarm_ids({22});
+  fake.raise_alarm();
+  ASSERT_TRUE(bring_up());
+  ASSERT_TRUE(wait_until([&] {return state_of("alarm_ids_known") == 1.0;}, 1000ms));
+  // Cleared at the pendant (not from here): no numbers without an alarm.
+  fake.knobs.swallow_error_id = true;
+  fake.clear_alarm();
+  ASSERT_TRUE(wait_until([&] {return state_of("error_status") == 0.0;}, 1000ms));
+  EXPECT_EQ(state_of("alarm_ids_known"), 0.0);
+  // A new alarm whose numbers cannot be read: those of the last one are not said for it.
+  fake.set_alarm_ids({9});
+  fake.raise_alarm();
+  ASSERT_TRUE(wait_until([&] {return state_of("error_status") == 1.0;}, 1000ms));
+  EXPECT_FALSE(wait_until([&] {return state_of("alarm_ids_known") == 1.0;}, 500ms));
+  fake.knobs.swallow_error_id = false;
+  ASSERT_TRUE(wait_until([&] {return state_of("alarm_ids_known") == 1.0;}, 2500ms));
+  EXPECT_EQ(alarm_ids_said(), (std::vector<double>{9}));
+}
+
+TEST_F(DashboardTest, AnUnreadableReplyIsNotKnownAndNotAskedFasterThanOnceASecond)
+{
+  fake.set_error_id_reply("[[22],[x]]");
+  fake.raise_alarm();
+  ASSERT_TRUE(bring_up());
+  std::this_thread::sleep_for(1500ms);
+  cycle();
+  EXPECT_EQ(state_of("alarm_ids_known"), 0.0);
+  EXPECT_EQ(state_of("alarm_id_count"), 0.0);
+  EXPECT_GE(fake.count("GetErrorID"), 1u);
+  EXPECT_LE(fake.count("GetErrorID"), 2u);
+}
+
+TEST_F(DashboardTest, MoreThanThirtyTwoIsNotKnown)
+{
+  std::vector<int> many;
+  for (int i = 0; i < 33; ++i) {many.push_back(i + 1);}
+  fake.set_alarm_ids(many);
+  fake.raise_alarm();
+  ASSERT_TRUE(bring_up());
+  ASSERT_TRUE(wait_until([&] {return fake.count("GetErrorID") >= 1;}, 1000ms));
+  std::this_thread::sleep_for(100ms);
+  cycle();
+  EXPECT_EQ(state_of("alarm_ids_known"), 0.0);
+}
+
+TEST_F(DashboardTest, ALostGetErrorIdIsNotKnownAndTheNextRequestStillGoes)
+{
+  fake.knobs.swallow_error_id = true;
+  fake.raise_alarm();
+  ASSERT_TRUE(bring_up());
+  ASSERT_TRUE(wait_until([&] {return fake.count("GetErrorID") >= 1;}, 1000ms));
+  std::this_thread::sleep_for(300ms);  // past the dashboard's reply_timeout_ms (200)
+  cycle();
+  EXPECT_EQ(state_of("alarm_ids_known"), 0.0);
+  EXPECT_EQ(ask(RequestKind::kReadInput, 1).result, RequestResult::kDone);  // a new connection
+  fake.knobs.swallow_error_id = false;
+  ASSERT_TRUE(wait_until([&] {return state_of("alarm_ids_known") == 1.0;}, 2000ms));
+  EXPECT_EQ(alarm_ids_said(), (std::vector<double>{22}));
 }

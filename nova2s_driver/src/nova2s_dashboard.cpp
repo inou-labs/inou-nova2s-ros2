@@ -1,9 +1,11 @@
 #include "nova2s_driver/nova2s_dashboard.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <limits>
 #include <thread>
+#include <utility>
 
 #include "nova2s_driver/dashboard.hpp"
 
@@ -22,6 +24,11 @@ constexpr std::uint64_t kEnabled = static_cast<std::uint64_t>(RobotMode::kEnable
 constexpr std::uint64_t kInError = static_cast<std::uint64_t>(RobotMode::kError);
 
 bool whole(double v) {return std::isfinite(v) && std::floor(v) == v;}
+// GetErrorID() read by the worker on its own: at most this often while the numbers of an alarm
+// are not known (a reply lost, unreadable, the port not lent), never in a tighter loop.
+constexpr std::chrono::milliseconds kAlarmIdsRetry{1000};
+// How often the worker looks for an alarm between requests.
+constexpr std::chrono::milliseconds kWorkerLook{100};
 constexpr double kLargestSeq = 9007199254740991.0;  // 2^53 - 1
 
 // 0 unless `v` is exactly one of the request kinds; checked as a double, before any cast
@@ -34,6 +41,16 @@ int kind_of(double v)
     return 0;
   }
   return static_cast<int>(v);
+}
+
+// RunningStatus 0 and every joint slower than `below_deg_s`.
+bool still(const Feedback & f, double below_deg_s)
+{
+  if (f.running_status != 0) {return false;}
+  for (double v : f.qd_actual_deg_s) {
+    if (!(std::fabs(v) < below_deg_s)) {return false;}
+  }
+  return true;
 }
 
 bool in_alarm(const Feedback & f)
@@ -66,6 +83,30 @@ std::string result_name(RequestResult r)
 }
 }  // namespace
 
+std::string why_not_lent(
+  const SharedLink::Servo & servo, bool faulted, bool stopping, const FeedbackSample & sample,
+  double at_rest_below_deg_s)
+{
+  if (faulted) {return "the arm hardware has faulted";}
+  if (stopping) {return "the arm hardware is stopping the arm";}
+  const Feedback & f = sample.feedback;
+  if (servo.any_sent) {
+    // Judged on a packet that came two servo periods after the last ServoJ went out: the packet
+    // saw the arm after it, and nothing is sent while the port is held.
+    if (sample.received_at - servo.last_sent_at < 2 * std::chrono::milliseconds(servo.period_ms)) {
+      return "a ServoJ went out less than two servo periods before the newest packet";
+    }
+    if (!servo.last_id_known) {return "the last ServoJ's queue id is not known";}
+    if (f.current_command_id < servo.last_sent_id) {
+      return "ServoJ of ours are still queued (CurrentCommandId " +
+             std::to_string(f.current_command_id) + ", last sent " +
+             std::to_string(servo.last_sent_id) + ")";
+    }
+  }
+  if (!still(f, at_rest_below_deg_s)) {return "the arm is not at rest";}
+  return "";
+}
+
 Nova2sDashboard::~Nova2sDashboard()
 {
   end_worker();
@@ -89,6 +130,7 @@ CallbackReturn Nova2sDashboard::on_init(const hardware_interface::HardwareInfo &
   robot_mode_ = enable_status_ = running_status_ = error_status_ = kNan;
   collision_state_ = safety_state_ = feedback_age_ms_ = kNan;
   value_state_ = kNan;
+  alarm_id_states_.fill(kNan);
   return CallbackReturn::SUCCESS;
 }
 
@@ -108,6 +150,11 @@ std::vector<hardware_interface::StateInterface> Nova2sDashboard::export_state_in
   out.emplace_back(g, "request_value", &value_state_);
   out.emplace_back(g, "request_error_id", &error_id_state_);
   out.emplace_back(g, "request_busy", &busy_state_);
+  out.emplace_back(g, "alarm_ids_known", &alarm_ids_known_state_);
+  out.emplace_back(g, "alarm_id_count", &alarm_id_count_state_);
+  for (std::size_t i = 0; i < kMaxAlarmIds; ++i) {
+    out.emplace_back(g, "alarm_id_" + std::to_string(i + 1), &alarm_id_states_[i]);
+  }
   return out;
 }
 
@@ -160,6 +207,10 @@ CallbackReturn Nova2sDashboard::on_configure(const rclcpp_lifecycle::State &)
     running_ = true;
     pending_.reset();
     busy_ = false;
+    alarm_now_ = false;
+    ids_known_ = false;
+    ids_.clear();
+    ids_tried_ = false;
   }
   worker_ = std::thread([this] {worker_loop();});
   RCLCPP_INFO(
@@ -252,6 +303,18 @@ return_type Nova2sDashboard::read(const rclcpp::Time &, const rclcpp::Duration &
   }
   feedback_age_ms_ = age_ms;
   std::lock_guard<std::mutex> lock(mutex_);
+  if (sample && age_ms <= config_.stale_after_ms) {
+    note_alarm(*sample);
+  } else {
+    alarm_now_ = false;  // nothing known: a fresh alarm after this is a new one
+  }
+  // Said only for the alarm they were read in, and only while it is still there.
+  const bool known = alarm_now_ && ids_known_ && ids_episode_ == alarm_episode_;
+  alarm_ids_known_state_ = known ? 1.0 : 0.0;
+  alarm_id_count_state_ = known ? static_cast<double>(ids_.size()) : 0.0;
+  for (std::size_t i = 0; i < kMaxAlarmIds; ++i) {
+    alarm_id_states_[i] = known && i < ids_.size() ? static_cast<double>(ids_[i]) : kNan;
+  }
   done_state_ = finished_seq_;
   result_state_ = static_cast<double>(finished_.result);
   value_state_ = finished_.value;
@@ -288,8 +351,13 @@ void Nova2sDashboard::worker_loop()
     Request request;
     {
       std::unique_lock<std::mutex> lock(mutex_);
-      wake_.wait(lock, [this] {return !running_ || pending_.has_value();});
+      wake_.wait_for(lock, kWorkerLook, [this] {return !running_ || pending_.has_value();});
       if (!running_) {return;}
+      if (!pending_) {
+        lock.unlock();
+        look_for_alarm_ids();
+        continue;
+      }
       request = *pending_;
       pending_.reset();
       busy_ = true;
@@ -310,11 +378,7 @@ void Nova2sDashboard::worker_loop()
 
 bool Nova2sDashboard::at_rest(const Feedback & f) const
 {
-  if (f.running_status != 0) {return false;}
-  for (double v : f.qd_actual_deg_s) {
-    if (!(std::fabs(v) < config_.at_rest_below_deg_s)) {return false;}
-  }
-  return true;
+  return still(f, config_.at_rest_below_deg_s);
 }
 
 std::optional<FeedbackSample> Nova2sDashboard::fresh_sample() const
@@ -330,13 +394,163 @@ bool Nova2sDashboard::still_fresh(const FeedbackSample & sample) const
   return Clock::now() - sample.received_at <= std::chrono::milliseconds(config_.stale_after_ms);
 }
 
+bool Nova2sDashboard::arm_servoing() const
+{
+  std::lock_guard<std::mutex> lock(link_->mutex);
+  return link_->servoing;
+}
+
+void Nova2sDashboard::note_alarm(const FeedbackSample & sample)
+{
+  if (sample.received_at < alarm_noted_at_) {return;}  // an older packet than one already seen
+  alarm_noted_at_ = sample.received_at;
+  const bool alarming = in_alarm(sample.feedback);
+  if (alarming && !alarm_now_) {++alarm_episode_;}
+  alarm_now_ = alarming;
+}
+
+void Nova2sDashboard::keep_alarm_ids(
+  std::uint64_t episode, std::optional<std::vector<std::int32_t>> ids)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (episode != alarm_episode_) {return;}  // read for an alarm that is over
+  ids_episode_ = episode;
+  ids_known_ = ids.has_value();
+  ids_ = ids ? std::move(*ids) : std::vector<std::int32_t>{};
+}
+
+std::optional<std::vector<std::int32_t>> Nova2sDashboard::read_error_ids(int timeout_ms)
+{
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ids_tried_ = true;
+    ids_tried_at_ = Clock::now();
+  }
+  auto r = link_->link.call("GetErrorID()", timeout_ms);
+  if (r.outcome != DashboardLink::Outcome::kAnswered) {
+    RCLCPP_WARN(
+      logger_, "GetErrorID(): %s; the alarm numbers are not known", outcome_name(r.outcome).c_str());
+    return std::nullopt;
+  }
+  if (r.reply.error_id != 0) {
+    RCLCPP_WARN(
+      logger_, "GetErrorID() refused: %s; the alarm numbers are not known",
+      explain_error_id(r.reply.error_id).c_str());
+    return std::nullopt;
+  }
+  auto ids = parse_error_ids(r.reply, kMaxAlarmIds);
+  if (!ids) {
+    RCLCPP_ERROR(
+      logger_, "GetErrorID(): a reply this driver cannot read in full (or more than %zu ids): "
+      "\"%s\"; the alarm numbers are not known", kMaxAlarmIds, r.said.c_str());
+  }
+  return ids;
+}
+
+std::optional<int> Nova2sDashboard::lend_for_read(
+  const std::optional<FeedbackSample> & sample, std::string * why)
+{
+  // The at-rest rule (design 4 (g2)). The servo thread waits for the port while a read holds it,
+  // so a read is let through only when the arm has nothing to do: nothing of ours queued, nothing
+  // sent lately, the arm at rest, and the arm component neither faulted nor stopping.
+  auto refuse = [&](const std::string & reason) -> std::optional<int> {
+      *why = reason;
+      return std::nullopt;
+    };
+  if (!sample || !still_fresh(*sample)) {return refuse("no fresh feedback");}
+  const auto & servo = link_->servo;
+  std::string judged = why_not_lent(
+    servo, link_->servo_faulted, link_->servo_stopping, *sample, config_.at_rest_below_deg_s);
+  if (!judged.empty()) {return refuse(judged);}
+  // A connection that is not in step is never opened anew while the arm servos. A late reply to
+  // an earlier read that has come since is skipped.
+  if (link_->link.poisoned()) {link_->link.skip_late_replies();}
+  if (!link_->link.connected() || link_->link.poisoned()) {
+    return refuse("the command port is not in step");
+  }
+  // Bounded by the servo thread's own reply timeout: the longest it may wait for the port.
+  return std::max(1, std::min(config_.reply_timeout_ms, servo.reply_timeout_ms));
+}
+
+void Nova2sDashboard::look_for_alarm_ids()
+{
+  auto s = feedback_.latest();
+  if (!s || !still_fresh(*s)) {return;}
+  std::uint64_t episode = 0;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!accepting_) {return;}
+    note_alarm(*s);
+    if (!alarm_now_) {return;}
+    if (ids_known_ && ids_episode_ == alarm_episode_) {return;}
+    if (ids_tried_ && Clock::now() - ids_tried_at_ < kAlarmIdsRetry) {return;}
+    // Counted as tried even if the port is not lent below: looked at again in a second.
+    ids_tried_ = true;
+    ids_tried_at_ = Clock::now();
+    episode = alarm_episode_;
+  }
+  std::optional<FeedbackSample> before;
+  if (arm_servoing()) {before = fresh_sample();}
+  std::unique_lock<std::mutex> lock(link_->mutex);
+  int timeout_ms = config_.reply_timeout_ms;
+  if (link_->servoing) {
+    std::string why;
+    auto lent = lend_for_read(before, &why);
+    if (!lent) {
+      RCLCPP_DEBUG(logger_, "GetErrorID() not sent while the arm servos: %s", why.c_str());
+      return;
+    }
+    timeout_ms = *lent;
+  } else {
+    std::string why;
+    if (!open_shared_link(
+        *link_, config_.robot_ip, config_.dashboard_port, config_.connect_timeout_ms, &why))
+    {
+      RCLCPP_WARN(logger_, "GetErrorID() not sent: command port %u: %s", config_.dashboard_port,
+        why.c_str());
+      return;
+    }
+  }
+  keep_alarm_ids(episode, read_error_ids(timeout_ms));
+}
+
+void Nova2sDashboard::read_back_alarm_ids()
+{
+  // Right after the ClearError() this request sent, on the port it holds (never servoing here).
+  if (!link_->link.connected() || link_->link.poisoned()) {return;}
+  auto s = fresh_sample();
+  if (!s) {return;}
+  std::uint64_t episode = 0;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    note_alarm(*s);
+    if (!alarm_now_) {return;}
+    episode = alarm_episode_;
+  }
+  keep_alarm_ids(episode, read_error_ids(config_.reply_timeout_ms));
+}
+
 Nova2sDashboard::Outcome Nova2sDashboard::run(const Request & request)
 {
   if (request.kind == 0) {return {RequestResult::kInvalid, kNan, 0};}
   const auto kind = static_cast<RequestKind>(request.kind);
+  const bool a_read = kind == RequestKind::kReadInput || kind == RequestKind::kReadOutput;
+  // A read while the arm servos is judged on a packet that came after it was asked for, taken
+  // before the port is: the port is then held only for the read itself.
+  std::optional<FeedbackSample> before;
+  if (a_read && arm_servoing()) {before = fresh_sample();}
   // Held to the last reading: the arm cannot activate in the middle of a request.
   std::unique_lock<std::mutex> lock(link_->mutex);
-  if (link_->servoing) {return {RequestResult::kArmServoing, kNan, 0};}
+  if (link_->servoing) {
+    if (!a_read) {return {RequestResult::kArmServoing, kNan, 0};}
+    std::string why;
+    auto lent = lend_for_read(before, &why);
+    if (!lent) {
+      RCLCPP_INFO(logger_, "Not reading while the arm servos: %s", why.c_str());
+      return {RequestResult::kArmServoing, kNan, 0};
+    }
+    return io(request, kind, *lent);
+  }
   // After a reply that never came the old connection is not used again: a new one carries no
   // late reply. Whether the sentence ran is told by the state read from 30004.
   std::string why;
@@ -356,7 +570,7 @@ Nova2sDashboard::Outcome Nova2sDashboard::run(const Request & request)
       out = clear_error(lock);
       break;
     default:
-      out = io(request, kind);
+      out = io(request, kind, config_.reply_timeout_ms);
       break;
   }
   return out;
@@ -493,6 +707,11 @@ Nova2sDashboard::Outcome Nova2sDashboard::clear_error(std::unique_lock<std::mute
   feedback_.mark(config_.at_rest_below_deg_s);
   // Right before it goes out, after the log and the mark (Codex, on #2 to #4 together, round 12).
   if (!still_fresh(*s)) {return {RequestResult::kNoFeedback, kNan, 0};}
+  {
+    // The numbers read before the clear are of the alarm it ends, whatever comes after.
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++alarm_episode_;
+  }
   const auto sent_at = Clock::now();
   auto r = link_->link.call("ClearError()", config_.reply_timeout_ms);
   if (r.outcome == DashboardLink::Outcome::kNotConnected) {
@@ -525,14 +744,19 @@ Nova2sDashboard::Outcome Nova2sDashboard::clear_error(std::unique_lock<std::mute
     return {RequestResult::kNoAnswer, mode, 0};
   }
   if (r.reply.error_id != 0) {
+    read_back_alarm_ids();
     return {RequestResult::kControllerRefused, mode, r.reply.error_id};
   }
   // Taken and the alarm still there: said as a failure (2026-12-16, user decision, as above).
-  if (in_alarm(*seen)) {return {RequestResult::kStillInAlarm, mode, 0};}
+  if (in_alarm(*seen)) {
+    read_back_alarm_ids();
+    return {RequestResult::kStillInAlarm, mode, 0};
+  }
   return {RequestResult::kDone, mode, 0};
 }
 
-Nova2sDashboard::Outcome Nova2sDashboard::io(const Request & request, RequestKind kind)
+Nova2sDashboard::Outcome Nova2sDashboard::io(
+  const Request & request, RequestKind kind, int read_timeout_ms)
 {
   const int count = kind == RequestKind::kReadInput ? config_.inputs : config_.outputs;
   if (!whole(request.terminal) || request.terminal < 1 || request.terminal > count) {
@@ -540,7 +764,7 @@ Nova2sDashboard::Outcome Nova2sDashboard::io(const Request & request, RequestKin
   }
   const int t = static_cast<int>(request.terminal);
   auto read_level = [&](const std::string & sentence, Outcome * failed) -> std::optional<int> {
-      auto r = link_->link.call(sentence, config_.reply_timeout_ms);
+      auto r = link_->link.call(sentence, read_timeout_ms);
       if (r.outcome != DashboardLink::Outcome::kAnswered) {
         *failed = {RequestResult::kNoAnswer, kNan, 0};
         return std::nullopt;

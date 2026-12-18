@@ -32,6 +32,29 @@ void DashboardLink::close()
   unanswered_.clear();
 }
 
+void DashboardLink::skip_late_replies()
+{
+  if (!socket_.is_open()) {return;}
+  while (true) {
+    std::uint8_t chunk[2048];
+    std::size_t n = 0;
+    if (socket_.receive(chunk, sizeof(chunk), &n, 0) != TcpSocket::Io::kOk) {break;}
+    buffer_.append(reinterpret_cast<const char *>(chunk), n);
+  }
+  auto end = buffer_.find(';');
+  while (!unanswered_.empty() && end != std::string::npos) {
+    auto reply = parse_reply(buffer_.substr(0, end + 1), nullptr);
+    if (!reply) {return;}
+    auto late = std::find_if(
+      unanswered_.begin(), unanswered_.end(),
+      [&](const std::string & earlier) {return answers(*reply, earlier);});
+    if (late == unanswered_.end()) {return;}
+    unanswered_.erase(late);
+    buffer_.erase(0, end + 1);
+    end = buffer_.find(';');
+  }
+}
+
 DashboardLink::Result DashboardLink::call(const std::string & command, int timeout_ms)
 {
   using clock = std::chrono::steady_clock;

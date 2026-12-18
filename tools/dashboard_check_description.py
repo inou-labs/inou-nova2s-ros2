@@ -32,7 +32,8 @@ for i in range(1, 7):
 commands = ["request_kind", "request_terminal", "request_value", "request_seq"]
 states = ["robot_mode", "enable_status", "running_status", "error_status", "collision_state",
           "safety_state", "feedback_age_ms", "request_done", "request_result", "request_value",
-          "request_error_id", "request_busy"]
+          "request_error_id", "request_busy", "alarm_ids_known", "alarm_id_count"]
+states += [f"alarm_id_{i}" for i in range(1, 33)]
 gpio = ('<gpio name="nova2s_dashboard">'
         + "".join(f'<command_interface name="{n}"/>' for n in commands)
         + "".join(f'<state_interface name="{n}"/>' for n in states) + '</gpio>')

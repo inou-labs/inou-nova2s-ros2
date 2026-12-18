@@ -7,6 +7,8 @@
 #define NOVA2S_DRIVER__DASHBOARD_HPP_
 
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
@@ -35,6 +37,14 @@ std::string servoj_command(
 
 // The queue id a queued command's reply carries ({ResultID}), or nullopt.
 std::optional<unsigned long long> queue_id_of(const Reply & reply);
+
+// The alarm numbers in GetErrorID()'s reply, flat and in the reply's order: the controller's
+// list first, then each joint servo's, duplicates kept. V4 replies
+//   ErrorID,{[[id,...],[id,...],...]},GetErrorID();
+// Strict: inside the braces only '[', ']', ',', '-', digits and spaces, one outer list of lists
+// of integers that fit an int32. Anything else, or more than `max_ids` ids, is nullopt (never
+// cut short). The ErrorID and the echo are the caller's (DashboardLink, answers()).
+std::optional<std::vector<std::int32_t>> parse_error_ids(const Reply & reply, std::size_t max_ids);
 
 // What a sentence that is not a reply means, where this driver knows. Matched whole.
 std::string explain_refusal(const std::string & said);
