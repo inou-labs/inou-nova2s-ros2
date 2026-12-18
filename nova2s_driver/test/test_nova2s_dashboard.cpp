@@ -143,12 +143,12 @@ protected:
     return wait_for(seq);
   }
 
-  std::unique_ptr<Nova2sSystem> make_arm()
+  std::unique_ptr<Nova2sSystem> make_arm(const ParamMap & changed = {})
   {
     auto a = std::make_unique<Nova2sSystem>();
-    EXPECT_EQ(
-      a->on_init(description(commanding_params(fake.dashboard_port(), fake.feedback_port()))),
-      CallbackReturn::SUCCESS);
+    auto params = commanding_params(fake.dashboard_port(), fake.feedback_port());
+    for (const auto & [k, v] : changed) {params[k] = v;}
+    EXPECT_EQ(a->on_init(description(params)), CallbackReturn::SUCCESS);
     return a;
   }
 
@@ -704,11 +704,13 @@ TEST_F(DashboardTest, ReadsOnceTheArmsOwnMotionIsOverAndThenMovesOn)
   arm = make_arm();
   ASSERT_EQ(arm->on_configure(state), CallbackReturn::SUCCESS);
   ASSERT_EQ(arm->on_activate(state), CallbackReturn::SUCCESS);
-  std::atomic<double> go_to_deg{0.0};
+  // Shared with the arm's thread by value: a failed ASSERT ends this function before TearDown
+  // stops that thread (Codex, on #8).
+  auto go_to_deg = std::make_shared<std::atomic<double>>(0.0);
   // 20 deg/s to 2 degrees, held, then on to wherever go_to_deg says (20 deg/s again).
   auto went_at_s = std::make_shared<std::atomic<double>>(-1.0);
-  run_arm([&go_to_deg, went_at_s](double t) {
-      const double target = go_to_deg;
+  run_arm([go_to_deg, went_at_s](double t) {
+      const double target = *go_to_deg;
       if (target == 0.0) {return std::min(2.0, 20.0 * t);}
       if (*went_at_s < 0.0) {*went_at_s = t;}
       return std::min(target, 2.0 + 20.0 * (t - *went_at_s));
@@ -720,7 +722,7 @@ TEST_F(DashboardTest, ReadsOnceTheArmsOwnMotionIsOverAndThenMovesOn)
   EXPECT_EQ(fake.count("ServoJ"), servoj_before);
   EXPECT_EQ(fake.count("Stop"), 0u);
   // The arm moves on after the read as before it.
-  go_to_deg = 4.0;
+  *go_to_deg = 4.0;
   ASSERT_TRUE(wait_until([&] {return fake.q_deg()[0] > 3.99;}, 2000ms));
   EXPECT_FALSE(arm_error);
   EXPECT_EQ(arm->fault(), "");
@@ -752,8 +754,8 @@ TEST_F(DashboardTest, AReadsLostReplyWhileTheArmServosDoesNotHoldItsNextMotionBa
   arm = make_arm();
   ASSERT_EQ(arm->on_configure(state), CallbackReturn::SUCCESS);
   ASSERT_EQ(arm->on_activate(state), CallbackReturn::SUCCESS);
-  std::atomic<double> target_deg{0.0};
-  run_arm([&target_deg](double) {return target_deg.load();});
+  auto target_deg = std::make_shared<std::atomic<double>>(0.0);  // by value, as above
+  run_arm([target_deg](double) {return target_deg->load();});
   std::this_thread::sleep_for(150ms);
   // Answered later than the arm's reply_timeout_ms (40), which bounds a lent read.
   fake.knobs.io_reply_delay_ms = 80;
@@ -763,10 +765,61 @@ TEST_F(DashboardTest, AReadsLostReplyWhileTheArmServosDoesNotHoldItsNextMotionBa
   fake.knobs.io_reply_delay_ms = 0;
   std::this_thread::sleep_for(150ms);  // the late reply has come
   // Ramped 1 degree, within the step limit: it goes out as ever, and nothing faults.
-  target_deg = 0.5;
+  *target_deg = 0.5;
   std::this_thread::sleep_for(60ms);
-  target_deg = 1.0;
+  *target_deg = 1.0;
   ASSERT_TRUE(wait_until([&] {return fake.q_deg()[0] > 0.99;}, 2000ms));
+  EXPECT_FALSE(arm_error);
+  EXPECT_EQ(arm->fault(), "");
+  EXPECT_EQ(fake.count("Stop"), 0u);
+  stop_arm_loop();
+  ASSERT_EQ(arm->on_deactivate(state), CallbackReturn::SUCCESS);
+}
+
+TEST_F(DashboardTest, NoServoJGoesOutAfterAFaultRaisedWhileAReadHeldThePort)
+{
+  // The servo thread decided to send while a lent read held the port; the arm faulted before
+  // the read let go (Codex, on #8). The arm's reply_timeout_ms is 250 here (the read may wait
+  // the dashboard's 200) and the read is answered after 150 ms, in step: the feedback, paused
+  // as the step is asked for, is seen stale (50 ms) meanwhile.
+  ASSERT_TRUE(bring_up());
+  arm = make_arm({{"reply_timeout_ms", "250"}});
+  ASSERT_EQ(arm->on_configure(state), CallbackReturn::SUCCESS);
+  ASSERT_EQ(arm->on_activate(state), CallbackReturn::SUCCESS);
+  auto target_deg = std::make_shared<std::atomic<double>>(0.0);
+  run_arm([target_deg](double) {return target_deg->load();});
+  std::this_thread::sleep_for(150ms);
+  fake.knobs.io_reply_delay_ms = 150;
+  send(RequestKind::kReadInput, 1);
+  ASSERT_TRUE(wait_until([&] {return fake.count("DI") == 1;}, 500ms));
+  // The servo thread decides to send within a period, on a packet still fresh, and waits for
+  // the port; the arm's read() goes to ERROR 50 ms on, while the read holds on.
+  *target_deg = 0.5;
+  fake.knobs.feedback_paused = true;
+  EXPECT_EQ(wait_for(seq).result, RequestResult::kDone);
+  std::this_thread::sleep_for(150ms);
+  EXPECT_TRUE(arm_error);
+  EXPECT_EQ(fake.count("ServoJ"), 0u);
+  fake.knobs.feedback_paused = false;
+  stop_arm_loop();
+  (void)arm->on_error(state);
+}
+
+TEST_F(DashboardTest, AStepAskedForWhileAReadHeldThePortIsJudgedAgainAndGoes)
+{
+  ASSERT_TRUE(bring_up());
+  arm = make_arm({{"reply_timeout_ms", "150"}});
+  ASSERT_EQ(arm->on_configure(state), CallbackReturn::SUCCESS);
+  ASSERT_EQ(arm->on_activate(state), CallbackReturn::SUCCESS);
+  auto target_deg = std::make_shared<std::atomic<double>>(0.0);
+  run_arm([target_deg](double) {return target_deg->load();});
+  std::this_thread::sleep_for(150ms);
+  fake.knobs.io_reply_delay_ms = 100;  // answered within the 150 ms
+  send(RequestKind::kReadInput, 1);
+  ASSERT_TRUE(wait_until([&] {return fake.count("DI") == 1;}, 500ms));
+  *target_deg = 0.5;
+  EXPECT_EQ(wait_for(seq).result, RequestResult::kDone);
+  ASSERT_TRUE(wait_until([&] {return fake.q_deg()[0] > 0.49;}, 2000ms));
   EXPECT_FALSE(arm_error);
   EXPECT_EQ(arm->fault(), "");
   EXPECT_EQ(fake.count("Stop"), 0u);
@@ -882,6 +935,41 @@ TEST_F(DashboardTest, NumbersOfAnEarlierAlarmAreNotSaidForTheNext)
   fake.knobs.swallow_error_id = false;
   ASSERT_TRUE(wait_until([&] {return state_of("alarm_ids_known") == 1.0;}, 2500ms));
   EXPECT_EQ(alarm_ids_said(), (std::vector<double>{9}));
+}
+
+TEST_F(DashboardTest, AnAlarmClearedAndRaisedBetweenTwoLooksIsANewOne)
+{
+  // The packets of the clear are overwritten before read() or the worker look at latest()
+  // (Codex, on #8): the reader still counts the new alarm.
+  fake.set_alarm_ids({22});
+  fake.raise_alarm();
+  ASSERT_TRUE(bring_up());
+  ASSERT_TRUE(wait_until([&] {return state_of("alarm_ids_known") == 1.0;}, 1000ms));
+  fake.knobs.swallow_error_id = true;
+  // No cycle() from here until the new alarm stands.
+  fake.clear_alarm();
+  std::this_thread::sleep_for(20ms);
+  fake.set_alarm_ids({9});
+  fake.raise_alarm();
+  std::this_thread::sleep_for(30ms);
+  cycle();
+  EXPECT_EQ(state_of("error_status"), 1.0);
+  EXPECT_EQ(state_of("alarm_ids_known"), 0.0);
+}
+
+TEST_F(DashboardTest, DeactivatingWaitsForTheWorkersOwnRead)
+{
+  fake.raise_alarm();
+  fake.knobs.swallow_error_id = true;  // the read waits its whole reply_timeout_ms (200)
+  ASSERT_TRUE(bring_up());
+  ASSERT_TRUE(wait_until([&] {return fake.count("GetErrorID") == 1;}, 1000ms));
+  const auto began = std::chrono::steady_clock::now();
+  ASSERT_EQ(dashboard->on_deactivate(state), CallbackReturn::SUCCESS);
+  const auto took = std::chrono::steady_clock::now() - began;
+  // It returned only once the read had ended, and nothing goes out after it.
+  EXPECT_GT(took, 50ms);
+  std::this_thread::sleep_for(1500ms);
+  EXPECT_EQ(fake.count("GetErrorID"), 1u);
 }
 
 TEST_F(DashboardTest, AnUnreadableReplyIsNotKnownAndNotAskedFasterThanOnceASecond)

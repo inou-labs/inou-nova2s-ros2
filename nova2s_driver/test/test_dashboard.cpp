@@ -1,6 +1,18 @@
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
+#include <future>
+#include <string>
+#include <thread>
+
 #include "nova2s_driver/dashboard.hpp"
+#include "nova2s_driver/dashboard_link.hpp"
 
 using namespace nova2s_driver;
 
@@ -155,4 +167,57 @@ TEST(ErrorIds, MoreThanTheMostIsNotKnownNeverCutShort)
   ASSERT_TRUE(ids);
   EXPECT_EQ(ids->size(), 32u);
   EXPECT_FALSE(ids_in("0,{[[" + a + "],[" + b + ",1],[],[],[],[],[]]},GetErrorID();"));
+}
+
+TEST(DashboardLink, SkippingLateRepliesIsBoundedAgainstAControllerThatKeepsSending)
+{
+  // A reply never comes; the other end sends without end instead (Codex, on #8). Skipping must
+  // take no more than its bounds and leave the link out of step.
+  using namespace std::chrono_literals;
+  int listen_fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_port = 0;
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ASSERT_EQ(::bind(listen_fd, reinterpret_cast<sockaddr *>(&a), sizeof(a)), 0);
+  ASSERT_EQ(::listen(listen_fd, 1), 0);
+  socklen_t length = sizeof(a);
+  ::getsockname(listen_fd, reinterpret_cast<sockaddr *>(&a), &length);
+  const auto port = ntohs(a.sin_port);
+  std::atomic<bool> on{true};
+  std::atomic<bool> go{false};
+  std::atomic<std::size_t> sent_bytes{0};
+  std::thread server([&] {
+      int c = ::accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
+      char sentence[64];
+      (void)::recv(c, sentence, sizeof(sentence), 0);
+      while (!go && on) {std::this_thread::sleep_for(1ms);}  // past the call's timeout
+      const std::string junk(65536, 'x');  // never a ';'
+      while (on) {
+        auto n = ::send(c, junk.data(), junk.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n > 0) {sent_bytes += static_cast<std::size_t>(n);}
+      }
+      ::close(c);
+    });
+  DashboardLink link;
+  std::string why;
+  ASSERT_TRUE(link.connect("127.0.0.1", port, 1000, &why)) << why;
+  EXPECT_EQ(link.call("DI(1)", 20).outcome, DashboardLink::Outcome::kTimedOut);
+  ASSERT_TRUE(link.poisoned());
+  go = true;
+  while (sent_bytes < 16 * DashboardLink::kSkipLateRepliesBytes) {
+    std::this_thread::sleep_for(1ms);
+  }
+  auto skipping = std::async(std::launch::async, [&link] {return link.skip_late_replies();});
+  const bool let_go = skipping.wait_for(30ms) == std::future_status::ready;
+  on = false;
+  const std::size_t taken = skipping.get();
+  const bool still_poisoned = link.poisoned();
+  link.close();
+  server.join();
+  ::close(listen_fd);
+  EXPECT_TRUE(let_go);
+  EXPECT_LE(taken, DashboardLink::kSkipLateRepliesBytes);
+  EXPECT_GT(taken, 0u);
+  EXPECT_TRUE(still_poisoned);
 }

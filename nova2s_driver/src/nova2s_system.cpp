@@ -46,10 +46,30 @@ DashboardLink::Result Nova2sSystem::call(const std::string & command, int timeou
   return link_->link.call(command, timeout_ms);
 }
 
-DashboardLink::Result Nova2sSystem::call_servoj(const std::string & sentence)
+std::optional<DashboardLink::Result> Nova2sSystem::call_servoj(const std::string & sentence)
 {
   if (!link_) {return DashboardLink::Result{};}
-  std::lock_guard<std::mutex> lock(link_->mutex);
+  std::unique_lock<std::mutex> lock(link_->mutex, std::try_to_lock);
+  bool waited = false;
+  if (!lock.owns_lock()) {
+    lock.lock();
+    waited = true;
+  }
+  // Judged again with the port held (Codex, on #8): the dashboard may have held it for a read,
+  // and in the meantime the arm may have faulted, been asked to stop, or lost its feedback or
+  // its commands. After any wait the step was judged on what is now old: not sent, and the
+  // servo loop decides again at once from what is now.
+  if (waited || faulted_ || !servo_running_) {return std::nullopt;}
+  const auto sample = feedback_.latest();
+  if (!sample || !judge_feedback(*sample, true).empty()) {return std::nullopt;}
+  {
+    std::lock_guard<std::mutex> command_lock(mutex_);
+    if (std::chrono::duration<double, std::milli>(Clock::now() - latest_command_at_).count() >
+      config_.stale_after_ms)
+    {
+      return std::nullopt;
+    }
+  }
   // A late reply to a read the dashboard was lent the port for (and that it gave up on) may have
   // come since: skipped, so it does not hold this ServoJ back (design 4 (g2)).
   if (link_->link.poisoned()) {link_->link.skip_late_replies();}
@@ -688,8 +708,17 @@ void Nova2sSystem::servo_loop()
     command = decision.command_deg;  // as written, so the next step is judged from it
     const std::string sentence = servoj_command(
       command, decision.t_s, config_.servo_aheadtime, config_.servo_gain);
+    const auto previous = previous_send;
     previous_send = Clock::now();
-    auto r = call_servoj(sentence);
+    auto sent = call_servoj(sentence);
+    if (!sent) {
+      // Not sent: judged again at once, from the newest command and packet (a fault or a stop
+      // asked for meanwhile is handled at the top of the loop).
+      previous_send = previous;
+      next = Clock::now();
+      continue;
+    }
+    const DashboardLink::Result & r = *sent;
     switch (r.outcome) {
       case DashboardLink::Outcome::kAnswered: {
           if (r.reply.error_id != 0) {

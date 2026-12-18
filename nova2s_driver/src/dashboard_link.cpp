@@ -32,27 +32,35 @@ void DashboardLink::close()
   unanswered_.clear();
 }
 
-void DashboardLink::skip_late_replies()
+std::size_t DashboardLink::skip_late_replies()
 {
-  if (!socket_.is_open()) {return;}
-  while (true) {
+  if (!socket_.is_open()) {return 0;}
+  // Bounded in time and in bytes (Codex, on #8): a controller that keeps sending must not keep
+  // the port, and the Stop() that may wait for it, held. Whatever is left unread leaves the link
+  // out of step, as before.
+  const auto deadline = std::chrono::steady_clock::now() + kSkipLateRepliesFor;
+  std::size_t taken = 0;
+  while (taken < kSkipLateRepliesBytes && std::chrono::steady_clock::now() < deadline) {
     std::uint8_t chunk[2048];
     std::size_t n = 0;
-    if (socket_.receive(chunk, sizeof(chunk), &n, 0) != TcpSocket::Io::kOk) {break;}
+    const std::size_t room = std::min(sizeof(chunk), kSkipLateRepliesBytes - taken);
+    if (socket_.receive(chunk, room, &n, 0) != TcpSocket::Io::kOk) {break;}
+    taken += n;
     buffer_.append(reinterpret_cast<const char *>(chunk), n);
   }
   auto end = buffer_.find(';');
   while (!unanswered_.empty() && end != std::string::npos) {
     auto reply = parse_reply(buffer_.substr(0, end + 1), nullptr);
-    if (!reply) {return;}
+    if (!reply) {break;}
     auto late = std::find_if(
       unanswered_.begin(), unanswered_.end(),
       [&](const std::string & earlier) {return answers(*reply, earlier);});
-    if (late == unanswered_.end()) {return;}
+    if (late == unanswered_.end()) {break;}
     unanswered_.erase(late);
     buffer_.erase(0, end + 1);
     end = buffer_.find(';');
   }
+  return taken;
 }
 
 DashboardLink::Result DashboardLink::call(const std::string & command, int timeout_ms)

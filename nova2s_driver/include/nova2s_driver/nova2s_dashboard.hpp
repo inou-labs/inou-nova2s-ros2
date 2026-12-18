@@ -177,9 +177,19 @@ private:
   std::optional<std::vector<std::int32_t>> read_error_ids(int timeout_ms);
   void look_for_alarm_ids();       // the worker, between requests
   void read_back_alarm_ids();      // after a ClearError() it sent, the port's mutex held
-  // With mutex_ held: what a packet says about the alarm (a new one starts a new episode).
-  void note_alarm(const FeedbackSample & sample);
-  void keep_alarm_ids(std::uint64_t episode, std::optional<std::vector<std::int32_t>> ids);
+  // Which alarm a packet shows: the reader's alarm generation, and the ClearError() sent from
+  // here (each one ends the alarm before it). With mutex_ held.
+  struct AlarmKey
+  {
+    std::uint64_t generation = 0;
+    std::uint64_t clears = 0;
+    bool operator==(const AlarmKey & o) const
+    {
+      return generation == o.generation && clears == o.clears;
+    }
+  };
+  AlarmKey alarm_key(const FeedbackSample & sample) const;
+  void keep_alarm_ids(AlarmKey key, std::optional<std::vector<std::int32_t>> ids);
   bool at_rest(const Feedback & f) const;
   std::optional<FeedbackSample> fresh_sample() const;
   bool still_fresh(const FeedbackSample & sample) const;
@@ -213,13 +223,12 @@ private:
   double finished_seq_ = 0.0;       // mutex_
   Outcome finished_;                // mutex_
 
-  // The alarm numbers (mutex_). An episode is one alarm: it begins when a packet shows an alarm
-  // after one that did not (or after none fresh), and again when ClearError() is sent. Numbers
-  // are said only for the episode they were read in.
-  bool alarm_now_ = false;
-  std::chrono::steady_clock::time_point alarm_noted_at_{};  // the packet alarm_now_ is from
-  std::uint64_t alarm_episode_ = 0;
-  std::uint64_t ids_episode_ = 0;
+  // The alarm numbers (mutex_), said only while the newest fresh packet shows the alarm they
+  // were read in (AlarmKey): the reader counts a new alarm at every edge it sees, in every
+  // packet (FeedbackReader::alarm_generation), and each ClearError() sent ends one.
+  std::uint64_t clears_sent_ = 0;
+  AlarmKey ids_key_;
+  bool reading_ids_ = false;        // mutex_: the worker reads them on its own; on_deactivate waits
   bool ids_known_ = false;
   std::vector<std::int32_t> ids_;
   std::chrono::steady_clock::time_point ids_tried_at_{};  // the last GetErrorID() sent

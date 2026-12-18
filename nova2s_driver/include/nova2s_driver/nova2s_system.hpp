@@ -15,6 +15,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -73,8 +74,10 @@ private:
   // One call on the shared command port, holding its mutex for the call only.
   DashboardLink::Result call(const std::string & command, int timeout_ms);
   // A ServoJ, recorded for the dashboard's at-rest rule in the same hold of the mutex
-  // (shared_link.hpp, SharedLink::servo).
-  DashboardLink::Result call_servoj(const std::string & sentence);
+  // (shared_link.hpp, SharedLink::servo). nullopt, and nothing sent, when the port was not
+  // free at once (a read held it) or, judged again with it held, the arm has faulted, is being
+  // ended, or its feedback or commands are stale: the caller decides again.
+  std::optional<DashboardLink::Result> call_servoj(const std::string & sentence);
   // The arm no longer owns the port: lets the dashboard use it again.
   void done_servoing();
   // Lets go of the shared link; closes the connection when `close` (after an error, or when it

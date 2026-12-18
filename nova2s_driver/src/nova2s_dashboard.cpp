@@ -207,7 +207,7 @@ CallbackReturn Nova2sDashboard::on_configure(const rclcpp_lifecycle::State &)
     running_ = true;
     pending_.reset();
     busy_ = false;
-    alarm_now_ = false;
+    reading_ids_ = false;
     ids_known_ = false;
     ids_.clear();
     ids_tried_ = false;
@@ -252,7 +252,8 @@ CallbackReturn Nova2sDashboard::on_deactivate(const rclcpp_lifecycle::State &)
     finished_ = Outcome{RequestResult::kCancelled, kNan, 0};
     pending_.reset();
   }
-  idle_.wait(lock, [this] {return !busy_;});
+  // The worker's own GetErrorID() too: nothing is sent once this returns (Codex, on #8).
+  idle_.wait(lock, [this] {return !busy_ && !reading_ids_;});
   return CallbackReturn::SUCCESS;
 }
 
@@ -303,13 +304,9 @@ return_type Nova2sDashboard::read(const rclcpp::Time &, const rclcpp::Duration &
   }
   feedback_age_ms_ = age_ms;
   std::lock_guard<std::mutex> lock(mutex_);
-  if (sample && age_ms <= config_.stale_after_ms) {
-    note_alarm(*sample);
-  } else {
-    alarm_now_ = false;  // nothing known: a fresh alarm after this is a new one
-  }
-  // Said only for the alarm they were read in, and only while it is still there.
-  const bool known = alarm_now_ && ids_known_ && ids_episode_ == alarm_episode_;
+  // Said only for the alarm they were read in, and only while a fresh packet still shows it.
+  const bool known = sample && age_ms <= config_.stale_after_ms && in_alarm(sample->feedback) &&
+    ids_known_ && ids_key_ == alarm_key(*sample);
   alarm_ids_known_state_ = known ? 1.0 : 0.0;
   alarm_id_count_state_ = known ? static_cast<double>(ids_.size()) : 0.0;
   for (std::size_t i = 0; i < kMaxAlarmIds; ++i) {
@@ -400,21 +397,17 @@ bool Nova2sDashboard::arm_servoing() const
   return link_->servoing;
 }
 
-void Nova2sDashboard::note_alarm(const FeedbackSample & sample)
+Nova2sDashboard::AlarmKey Nova2sDashboard::alarm_key(const FeedbackSample & sample) const
 {
-  if (sample.received_at < alarm_noted_at_) {return;}  // an older packet than one already seen
-  alarm_noted_at_ = sample.received_at;
-  const bool alarming = in_alarm(sample.feedback);
-  if (alarming && !alarm_now_) {++alarm_episode_;}
-  alarm_now_ = alarming;
+  return AlarmKey{sample.alarm_generation, clears_sent_};
 }
 
 void Nova2sDashboard::keep_alarm_ids(
-  std::uint64_t episode, std::optional<std::vector<std::int32_t>> ids)
+  AlarmKey key, std::optional<std::vector<std::int32_t>> ids)
 {
+  // Kept with the alarm they were read for; read() says them only while that alarm stands.
   std::lock_guard<std::mutex> lock(mutex_);
-  if (episode != alarm_episode_) {return;}  // read for an alarm that is over
-  ids_episode_ = episode;
+  ids_key_ = key;
   ids_known_ = ids.has_value();
   ids_ = ids ? std::move(*ids) : std::vector<std::int32_t>{};
 }
@@ -475,20 +468,32 @@ std::optional<int> Nova2sDashboard::lend_for_read(
 void Nova2sDashboard::look_for_alarm_ids()
 {
   auto s = feedback_.latest();
-  if (!s || !still_fresh(*s)) {return;}
-  std::uint64_t episode = 0;
+  if (!s || !still_fresh(*s) || !in_alarm(s->feedback)) {return;}
+  AlarmKey key;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!accepting_) {return;}
-    note_alarm(*s);
-    if (!alarm_now_) {return;}
-    if (ids_known_ && ids_episode_ == alarm_episode_) {return;}
+    key = alarm_key(*s);
+    if (ids_known_ && ids_key_ == key) {return;}
     if (ids_tried_ && Clock::now() - ids_tried_at_ < kAlarmIdsRetry) {return;}
     // Counted as tried even if the port is not lent below: looked at again in a second.
     ids_tried_ = true;
     ids_tried_at_ = Clock::now();
-    episode = alarm_episode_;
+    // Taken in the same hold as accepting_: a deactivation waits for this read to end.
+    reading_ids_ = true;
   }
+  struct Done
+  {
+    Nova2sDashboard * self;
+    ~Done()
+    {
+      {
+        std::lock_guard<std::mutex> lock(self->mutex_);
+        self->reading_ids_ = false;
+      }
+      self->idle_.notify_all();
+    }
+  } done{this};
   std::optional<FeedbackSample> before;
   if (arm_servoing()) {before = fresh_sample();}
   std::unique_lock<std::mutex> lock(link_->mutex);
@@ -511,7 +516,7 @@ void Nova2sDashboard::look_for_alarm_ids()
       return;
     }
   }
-  keep_alarm_ids(episode, read_error_ids(timeout_ms));
+  keep_alarm_ids(key, read_error_ids(timeout_ms));
 }
 
 void Nova2sDashboard::read_back_alarm_ids()
@@ -519,15 +524,13 @@ void Nova2sDashboard::read_back_alarm_ids()
   // Right after the ClearError() this request sent, on the port it holds (never servoing here).
   if (!link_->link.connected() || link_->link.poisoned()) {return;}
   auto s = fresh_sample();
-  if (!s) {return;}
-  std::uint64_t episode = 0;
+  if (!s || !in_alarm(s->feedback)) {return;}
+  AlarmKey key;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    note_alarm(*s);
-    if (!alarm_now_) {return;}
-    episode = alarm_episode_;
+    key = alarm_key(*s);
   }
-  keep_alarm_ids(episode, read_error_ids(config_.reply_timeout_ms));
+  keep_alarm_ids(key, read_error_ids(config_.reply_timeout_ms));
 }
 
 Nova2sDashboard::Outcome Nova2sDashboard::run(const Request & request)
@@ -710,7 +713,7 @@ Nova2sDashboard::Outcome Nova2sDashboard::clear_error(std::unique_lock<std::mute
   {
     // The numbers read before the clear are of the alarm it ends, whatever comes after.
     std::lock_guard<std::mutex> lock(mutex_);
-    ++alarm_episode_;
+    ++clears_sent_;
   }
   const auto sent_at = Clock::now();
   auto r = link_->link.call("ClearError()", config_.reply_timeout_ms);

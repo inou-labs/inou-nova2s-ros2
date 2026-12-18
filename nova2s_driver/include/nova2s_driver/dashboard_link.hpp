@@ -7,6 +7,8 @@
 #ifndef NOVA2S_DRIVER__DASHBOARD_LINK_HPP_
 #define NOVA2S_DRIVER__DASHBOARD_LINK_HPP_
 
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -42,7 +44,12 @@ public:
   // Without waiting: takes what has already come and drops each whole frame that is the late
   // reply to an unanswered command, so the link is in step again once every one has come.
   // Stops at the first frame that answers none of them (left for the next call to judge).
-  void skip_late_replies();
+  // Takes at most kSkipLateRepliesBytes and kSkipLateRepliesFor; past either, it stops, and
+  // the link stays out of step unless every late reply was among what it took.
+  // Returns how many bytes it took off the connection.
+  std::size_t skip_late_replies();
+  static constexpr std::size_t kSkipLateRepliesBytes = 4096;
+  static constexpr std::chrono::milliseconds kSkipLateRepliesFor{2};
   void close();
   bool connected() const {return socket_.is_open();}
   bool poisoned() const {return !unanswered_.empty();}
