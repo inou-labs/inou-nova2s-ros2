@@ -350,6 +350,21 @@ JTC はゴールがキャンセルされると、その時の**測った**位置
 - GPIO の状態インタフェース `alarm_ids_known`・`alarm_id_count`・`alarm_id_1`〜`alarm_id_32` で出し、
   `DashboardController` が `~/safety_state` にする。`alarm` が false なら `alarm_ids_known` は false、`alarm_ids` は空。
 
+**既知の穴**（Codex の #8 の7巡目の Important。Blocking が無くなった巡でレビューを終える規則により、直さずに残す）：
+
+1. **`GetErrorID()` の前の静止の確かめが、送る直前でない**（`nova2s_dashboard.cpp` の `look_for_alarm_ids`・`read_error_ids`）。
+   - 起こりうること：`lend_for_read()` が読みを貸した後、`read_error_ids()` が `mutex_`（試した時刻を書くため）を待つ。
+     その間に腕が ERROR になったり 30004 が古くなったりしても、`GetErrorID()` は送られる。
+   - 影響：腕の ERROR の後の `Stop()` が、その読みの応答待ち（最大で腕とダッシュボードの `reply_timeout_ms` の短い方）だけ遅れうる。
+   - 閉じ方：試した時刻の記録と `mutex_` の取得を済ませた後、送る直前に、静止中の読みの条件（上の 1.〜6.）を最新のパケットで
+     もう一度確かめる。
+2. **「最後の ServoJ から2周期」を、ServoJ を送る前の時刻から測っている**（`nova2s_system.cpp` の `call_servoj` が
+   `last_sent_at` を TCP で送る前に書き、`nova2s_dashboard.cpp` の `why_not_lent` がそこから測る）。
+   - 起こりうること：送信が TCP で遅れると、実際に送ってから2周期たつ前に、読みが貸されうる。
+   - 影響：キューの id の条件（4.）と静止の条件（5.）は別に見ているので、こちらの ServoJ がキューに残る間は貸さない。
+     弱くなるのは、2周期の余裕だけである。
+   - 閉じ方：ServoJ の正常な応答を受け取った時刻を記録し、そこから2周期を測る。
+
 ## 5. 設定
 
 - 設定ファイルの雛形：`nova2s_driver/config/nova2s_hardware_template.yaml`。これを写して埋め、次のように渡す。
