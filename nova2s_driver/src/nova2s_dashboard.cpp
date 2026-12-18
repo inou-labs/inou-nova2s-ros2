@@ -750,11 +750,21 @@ Nova2sDashboard::Outcome Nova2sDashboard::clear_error(std::unique_lock<std::mute
   // awaited only reply_timeout_ms: the longest a motion can go on before Stop() can be sent
   // (one command port, one sentence at a time).
   feedback_.mark(config_.at_rest_below_deg_s);
-  // Right before it goes out, after the log and the mark (Codex, on #2 to #4 together, round 12).
-  if (!still_fresh(*s)) {return {RequestResult::kNoFeedback, kNan, 0};}
+  // Right before it goes out, after the log, the mark and the wait for mutex_: judged again, in
+  // full, on the newest packet (Codex, on #2 to #4 together, round 12; on #8, round 6). Only then
+  // is it counted as sent.
+  if (before_clear_check_for_test_) {before_clear_check_for_test_();}
   {
-    // The numbers read before the clear are of the alarm it ends, whatever comes after.
     std::lock_guard<std::mutex> lock(mutex_);
+    const auto newest = feedback_.latest();
+    if (!newest || newest->seq < s->seq || !still_fresh(*newest)) {
+      return {RequestResult::kNoFeedback, kNan, 0};
+    }
+    if (!in_alarm(newest->feedback)) {
+      return {RequestResult::kWrongState, static_cast<double>(newest->feedback.robot_mode), 0};
+    }
+    if (!at_rest(newest->feedback)) {return {RequestResult::kMoving, kNan, 0};}
+    // The numbers read before the clear are of the alarm it ends, whatever comes after.
     ++clears_sent_;
   }
   const auto sent_at = Clock::now();

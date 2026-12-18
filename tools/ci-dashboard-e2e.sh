@@ -42,3 +42,5 @@ colcon build --event-handlers console_direct- --cmake-args -DBUILD_TESTING=ON
 echo "### dashboard end to end (${DISTRO}), network disconnected"
 docker network disconnect bridge "${CONTAINER}"
 docker exec "${CONTAINER}" bash -c 'export PATH=/usr/bin:/bin:$PATH; /tmp/ws/src/nova2s-ros2/tools/check-dashboard-services.sh /tmp/ws'
+echo "### dashboard end to end (${DISTRO}), a description without the alarm number interfaces"
+docker exec "${CONTAINER}" bash -c 'export PATH=/usr/bin:/bin:$PATH; /tmp/ws/src/nova2s-ros2/tools/check-dashboard-services.sh /tmp/ws --without-alarm-ids'

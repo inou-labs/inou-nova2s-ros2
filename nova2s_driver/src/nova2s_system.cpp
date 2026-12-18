@@ -525,6 +525,10 @@ void Nova2sSystem::raise_fault(const std::string & why, bool send_stop)
 {
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    // Nothing more is lent to the dashboard's reads, from the same moment faulted_ is set, before
+    // the log (without the port's mutex; Codex, on #8, rounds 2 and 6). Only by the arm that
+    // servos: another component's fault says nothing of it.
+    if (link_ && link_->servo_owner.load() == this) {link_->servo_faulted = true;}
     if (!faulted_) {
       fault_ = why;
       stop_wanted_ = send_stop;
@@ -532,9 +536,6 @@ void Nova2sSystem::raise_fault(const std::string & why, bool send_stop)
       RCLCPP_ERROR(logger_, "%s%s", why.c_str(), send_stop ? "; stopping the arm" : "");
     }
   }
-  // Nothing more is lent to the dashboard's reads (at once, without the port's mutex). Only by
-  // the arm that servos: another component's fault says nothing of it (Codex, on #8, round 2).
-  if (link_ && link_->servo_owner.load() == this) {link_->servo_faulted = true;}
   wake_.notify_all();
 }
 

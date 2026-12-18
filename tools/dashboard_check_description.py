@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """Prints the robot description for check-dashboard-services.sh: the arm and the dashboard
-of ONE fake Nova 2s on 127.0.0.1, sharing its command port. Test values, not a cell's."""
+of ONE fake Nova 2s on 127.0.0.1, sharing its command port. Test values, not a cell's.
+
+    dashboard_check_description.py <dashboard_port> <feedback_port> [--without-alarm-ids]
+
+--without-alarm-ids: as a description written before the alarm numbers were added (no
+alarm_ids_known, alarm_id_count, alarm_id_1..32), which must still start."""
 import sys
 
 dp, fp = sys.argv[1], sys.argv[2]
@@ -32,8 +37,9 @@ for i in range(1, 7):
 commands = ["request_kind", "request_terminal", "request_value", "request_seq"]
 states = ["robot_mode", "enable_status", "running_status", "error_status", "collision_state",
           "safety_state", "feedback_age_ms", "request_done", "request_result", "request_value",
-          "request_error_id", "request_busy", "alarm_ids_known", "alarm_id_count"]
-states += [f"alarm_id_{i}" for i in range(1, 33)]
+          "request_error_id", "request_busy"]
+if "--without-alarm-ids" not in sys.argv[3:]:
+    states += ["alarm_ids_known", "alarm_id_count"] + [f"alarm_id_{i}" for i in range(1, 33)]
 gpio = ('<gpio name="nova2s_dashboard">'
         + "".join(f'<command_interface name="{n}"/>' for n in commands)
         + "".join(f'<state_interface name="{n}"/>' for n in states) + '</gpio>')

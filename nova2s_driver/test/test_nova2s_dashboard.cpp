@@ -1336,6 +1336,22 @@ TEST_F(DashboardTest, NumbersAreNotSaidOnceAPacketIsLostEvenBeforeTheNextComes)
   EXPECT_FALSE(said);
 }
 
+TEST_F(DashboardTest, AClearIsNotSentOnFeedbackThatWentQuietWhileItWaited)
+{
+  // Judged on a fresh packet, then held up (waiting for mutex_, say) while 30004 goes quiet:
+  // ClearError() is not sent (Codex, on #8, round 6).
+  fake.raise_alarm();
+  FakeNova2s * controller = &fake;
+  dashboard->set_before_clear_check_for_test([controller] {
+      controller->knobs.feedback_paused = true;
+      std::this_thread::sleep_for(80ms);  // longer than stale_after_ms (50)
+    });
+  ASSERT_TRUE(bring_up());
+  EXPECT_EQ(ask(RequestKind::kClearError).result, RequestResult::kNoFeedback);
+  EXPECT_EQ(fake.count("ClearError"), 0u);
+  fake.knobs.feedback_paused = false;
+}
+
 TEST_F(DashboardTest, DeactivatingWaitsForTheWorkersOwnRead)
 {
   fake.raise_alarm();

@@ -137,6 +137,11 @@ public:
   {
     before_alarm_look_for_test_ = std::move(f);
   }
+  // For the tests: run on the worker right before ClearError() is judged for the last time.
+  void set_before_clear_check_for_test(std::function<void()> f)
+  {
+    before_clear_check_for_test_ = std::move(f);
+  }
 
   CallbackReturn on_init(const hardware_interface::HardwareInfo & info) override;
   CallbackReturn on_configure(const rclcpp_lifecycle::State & previous_state) override;
@@ -213,6 +218,7 @@ private:
   rclcpp::Logger logger_ = rclcpp::get_logger("Nova2sDashboard");
   std::function<void()> after_skip_for_test_;
   std::function<void()> before_alarm_look_for_test_;
+  std::function<void()> before_clear_check_for_test_;
   DashboardConfig config_;
   FeedbackReader feedback_;
   std::shared_ptr<SharedLink> link_;

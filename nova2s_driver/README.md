@@ -49,6 +49,11 @@ DobotStudio Pro、Inou Robot Studio の `nova2s` アダプタ、Dobot の ROS �
 
 接頭辞は `<ros2_control name>` で、たとえば `nova2s_dashboard/request_seq` になる。
 記述では、同じ名前の `<gpio>` に下の command・state のインタフェースをすべて書く（例は `tools/dashboard_check_description.py`）。
+- アラーム番号の状態インタフェース（`alarm_ids_known`・`alarm_id_count`・`alarm_id_1`〜`alarm_id_32`）は、記述に書いていなくても
+  ハードウェアが自分で出す（`export_state_interfaces`）。
+  - それらを足す前に書かれた記述でも、そのまま起動し、`DashboardController` はアラーム番号を出す。
+  - これは `tools/check-dashboard-services.sh <ws> --without-alarm-ids` で確かめている。CI も両方を走らせる。
+  - 使う側は、記述をこの表とそろえるために、これらを `<gpio>` に足してよい（足さなくても動きは同じ）。
 
 | 種類 | 名前 | 意味 |
 |---|---|---|

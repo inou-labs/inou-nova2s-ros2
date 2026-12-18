@@ -54,8 +54,9 @@
 
 アラーム番号：`alarm_ids_known` が true のときだけ、`alarm_ids` に `GetErrorID()` の番号を応答の順で出す（制御器の分、
 続いて各関節のサーボの分。重複も残す）。`alarm` が false なら、`alarm_ids_known` は false で `alarm_ids` は空。
-ハードウェアの状態インタフェース（`alarm_ids_known`・`alarm_id_count`・`alarm_id_1`〜`alarm_id_32`）が欠けた・整数でない
-ときも false にする。番号の意味（Dobot のアラーム表）は使う側が引く。**実機の応答の形は未確認**（文書 V4 の形に合わせた）。
+ハードウェアの状態インタフェース（`alarm_ids_known`・`alarm_id_count`・`alarm_id_1`〜`alarm_id_32`）の値が欠けた・整数でない
+ときも false にする。これらのインタフェースは `Nova2sDashboard` が記述に関わらず出すので、記述の `<gpio>` に書いていない
+（番号を足す前の）記述でもこのコントローラは起動する（`nova2s_driver/README.md`）。番号の意味（Dobot のアラーム表）は使う側が引く。**実機の応答の形は未確認**（文書 V4 の形に合わせた）。
 
 ## 端から端までの確かめ（機械なし）
 

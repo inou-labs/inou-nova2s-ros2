@@ -3,7 +3,10 @@
 # controller, with a ros2_control_node. Runs only where there is no network but loopback, so
 # it cannot reach a real arm (EnableRobot()/DisableRobot()/DOInstant() are sent).
 #
-#   (in a built workspace)  tools/check-dashboard-services.sh <workspace>
+#   (in a built workspace)  tools/check-dashboard-services.sh <workspace> [--without-alarm-ids]
+#
+# --without-alarm-ids: with a description that does not declare the alarm number interfaces
+# (as one written before them): it must start and work the same.
 set -euo pipefail
 
 WS="${1:?usage: $0 <colcon workspace with nova2s_driver built with BUILD_TESTING=ON>}"
@@ -36,8 +39,19 @@ source "${WS}/install/setup.bash"
 set -u
 
 WORK="$(mktemp -d)"
+# Each started in a session of its own (setsid) and ended as a group: `ros2 run` leaves the
+# node it starts running when only it is killed, and a second check in the same container
+# would then talk to the first one's controller manager.
 cleanup() {
-  for pid in ${PIDS:-}; do kill "${pid}" 2>/dev/null || true; done
+  for pid in ${PIDS:-}; do kill -- "-${pid}" 2>/dev/null || kill "${pid}" 2>/dev/null || true; done
+  # The nodes end a moment after their signal: waited for (at most 5 s), so a check run next
+  # starts with none of them left.
+  for _ in $(seq 1 50); do
+    alive=0
+    for pid in ${PIDS:-}; do kill -0 -- "-${pid}" 2>/dev/null && alive=1; done
+    [[ ${alive} -eq 0 ]] && break
+    sleep 0.1
+  done
   wait 2>/dev/null || true
   rm -rf "${WORK}"
 }
@@ -49,7 +63,7 @@ PIDS=""
 # port it bound is its own (no SO_REUSEPORT), so every connection to it reaches the fake.
 # The alarm the check raises (SIGUSR1): its numbers in a given order, one twice, over two lists.
 NOVA2S_FAKE_ERROR_ID_REPLY='[[22,7],[],[22],[],[],[],[]]' \
-  "${WS}/build/nova2s_driver/fake_nova2s_server" 0 0 > "${WORK}/fake.log" 2>&1 &
+  setsid "${WS}/build/nova2s_driver/fake_nova2s_server" 0 0 > "${WORK}/fake.log" 2>&1 &
 FAKE=$!
 PIDS="$PIDS ${FAKE}"
 DP=""
@@ -71,7 +85,7 @@ if [[ ! "${DP}" =~ ^[1-9][0-9]*$ || ! "${FP}" =~ ^[1-9][0-9]*$ ]] || ! kill -0 "
 fi
 echo "fake controller on 127.0.0.1: commands ${DP}, feedback ${FP}"
 
-python3 "${HERE}/dashboard_check_description.py" "${DP}" "${FP}" > "${WORK}/robot.urdf"
+python3 "${HERE}/dashboard_check_description.py" "${DP}" "${FP}" "${@:2}" > "${WORK}/robot.urdf"
 cat > "${WORK}/controllers.yaml" <<YAML
 controller_manager:
   ros__parameters:
@@ -88,11 +102,11 @@ nova2s_dashboard_controller:
 YAML
 
 # The controller manager takes the description from the robot_description topic.
-ros2 run robot_state_publisher robot_state_publisher --ros-args \
+setsid ros2 run robot_state_publisher robot_state_publisher --ros-args \
   -p robot_description:="$(cat "${WORK}/robot.urdf")" > "${WORK}/rsp.log" 2>&1 &
 PIDS="$PIDS $!"
 # Humble listens on ~/robot_description, Jazzy on robot_description: both made /robot_description.
-ros2 run controller_manager ros2_control_node --ros-args \
+setsid ros2 run controller_manager ros2_control_node --ros-args \
   -r /controller_manager/robot_description:=/robot_description \
   --params-file "${WORK}/controllers.yaml" > "${WORK}/cm.log" 2>&1 &
 PIDS="$PIDS $!"
