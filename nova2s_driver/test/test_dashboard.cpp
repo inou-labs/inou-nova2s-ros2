@@ -7,7 +7,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <algorithm>
 #include <future>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -169,55 +171,111 @@ TEST(ErrorIds, MoreThanTheMostIsNotKnownNeverCutShort)
   EXPECT_FALSE(ids_in("0,{[[" + a + "],[" + b + ",1],[],[],[],[],[]]},GetErrorID();"));
 }
 
+namespace
+{
+// A command port that takes one sentence, never answers it, and then, once told, sends
+// without end and never a ';'.
+struct JunkServer
+{
+  JunkServer()
+  {
+    listen_fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = 0;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::bind(listen_fd, reinterpret_cast<sockaddr *>(&a), sizeof(a)) != 0 ||
+      ::listen(listen_fd, 1) != 0)
+    {
+      throw std::runtime_error("cannot listen");
+    }
+    socklen_t length = sizeof(a);
+    ::getsockname(listen_fd, reinterpret_cast<sockaddr *>(&a), &length);
+    port = ntohs(a.sin_port);
+    thread = std::thread([this] {
+        int c = ::accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
+        char sentence[64];
+        (void)::recv(c, sentence, sizeof(sentence), 0);
+        while (!go && on) {std::this_thread::sleep_for(std::chrono::milliseconds(1));}
+        const std::string junk(65536, 'x');
+        while (on) {
+          auto n = ::send(c, junk.data(), junk.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
+          if (n > 0) {sent_bytes += static_cast<std::size_t>(n);}
+        }
+        ::close(c);
+      });
+  }
+  // The client's side is closed first (the caller's), so a blocked send ends.
+  void end()
+  {
+    on = false;
+    if (thread.joinable()) {thread.join();}
+    ::close(listen_fd);
+  }
+  ~JunkServer() {if (thread.joinable()) {end();}}
+
+  int listen_fd = -1;
+  std::uint16_t port = 0;
+  std::atomic<bool> on{true};
+  std::atomic<bool> go{false};
+  std::atomic<std::size_t> sent_bytes{0};
+  std::thread thread;
+};
+}  // namespace
+
 TEST(DashboardLink, SkippingLateRepliesIsBoundedAgainstAControllerThatKeepsSending)
 {
   // A reply never comes; the other end sends without end instead (Codex, on #8). Skipping must
   // take no more than its bounds and leave the link out of step.
   using namespace std::chrono_literals;
-  int listen_fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  sockaddr_in a{};
-  a.sin_family = AF_INET;
-  a.sin_port = 0;
-  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  ASSERT_EQ(::bind(listen_fd, reinterpret_cast<sockaddr *>(&a), sizeof(a)), 0);
-  ASSERT_EQ(::listen(listen_fd, 1), 0);
-  socklen_t length = sizeof(a);
-  ::getsockname(listen_fd, reinterpret_cast<sockaddr *>(&a), &length);
-  const auto port = ntohs(a.sin_port);
-  std::atomic<bool> on{true};
-  std::atomic<bool> go{false};
-  std::atomic<std::size_t> sent_bytes{0};
-  std::thread server([&] {
-      int c = ::accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
-      char sentence[64];
-      (void)::recv(c, sentence, sizeof(sentence), 0);
-      while (!go && on) {std::this_thread::sleep_for(1ms);}  // past the call's timeout
-      const std::string junk(65536, 'x');  // never a ';'
-      while (on) {
-        auto n = ::send(c, junk.data(), junk.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
-        if (n > 0) {sent_bytes += static_cast<std::size_t>(n);}
-      }
-      ::close(c);
-    });
+  JunkServer server;
   DashboardLink link;
   std::string why;
-  ASSERT_TRUE(link.connect("127.0.0.1", port, 1000, &why)) << why;
+  ASSERT_TRUE(link.connect("127.0.0.1", server.port, 1000, &why)) << why;
   EXPECT_EQ(link.call("DI(1)", 20).outcome, DashboardLink::Outcome::kTimedOut);
   ASSERT_TRUE(link.poisoned());
-  go = true;
-  while (sent_bytes < 16 * DashboardLink::kSkipLateRepliesBytes) {
+  server.go = true;
+  while (server.sent_bytes < 16 * DashboardLink::kSkipLateRepliesBytes) {
     std::this_thread::sleep_for(1ms);
   }
   auto skipping = std::async(std::launch::async, [&link] {return link.skip_late_replies();});
   const bool let_go = skipping.wait_for(30ms) == std::future_status::ready;
-  on = false;
+  server.on = false;
   const std::size_t taken = skipping.get();
   const bool still_poisoned = link.poisoned();
   link.close();
-  server.join();
-  ::close(listen_fd);
+  server.end();
   EXPECT_TRUE(let_go);
   EXPECT_LE(taken, DashboardLink::kSkipLateRepliesBytes);
   EXPECT_GT(taken, 0u);
   EXPECT_TRUE(still_poisoned);
+}
+
+TEST(DashboardLink, WhatPilesUpAcrossSkipsIsBoundedAndLeavesTheLinkOutOfStep)
+{
+  // Skipped again and again (each read at rest asks), the unread bytes must not pile up
+  // without end (Codex, on #8, round 2).
+  using namespace std::chrono_literals;
+  JunkServer server;
+  DashboardLink link;
+  std::string why;
+  ASSERT_TRUE(link.connect("127.0.0.1", server.port, 1000, &why)) << why;
+  EXPECT_EQ(link.call("DI(1)", 20).outcome, DashboardLink::Outcome::kTimedOut);
+  server.go = true;
+  while (server.sent_bytes < 64 * DashboardLink::kSkipLateRepliesBytes) {
+    std::this_thread::sleep_for(1ms);
+  }
+  std::size_t most = 0;
+  for (int i = 0; i < 40; ++i) {
+    link.skip_late_replies();
+    most = std::max(most, link.buffered_bytes());
+  }
+  const bool still_poisoned = link.poisoned();
+  // Even with nothing unanswered left to wait for, only Stop() goes out on it.
+  const auto refused = link.call("DI(1)", 20);
+  link.close();
+  server.end();
+  EXPECT_LE(most, DashboardLink::kMaxBufferedBytes);
+  EXPECT_TRUE(still_poisoned);
+  EXPECT_EQ(refused.outcome, DashboardLink::Outcome::kNotConnected);
 }

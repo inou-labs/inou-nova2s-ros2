@@ -37,7 +37,9 @@ struct SharedLink
   bool servoing = false;  // guarded by mutex
   // Which arm component servos: only it may say it has stopped. Another arm on the same
   // controller is not activated while one servos (Codex, on #2). Guarded by mutex.
-  const void * servo_owner = nullptr;
+  // Atomic so an arm can tell, without the mutex, whether it is the one (its read() never
+  // waits on the port); written with the mutex held.
+  std::atomic<const void *> servo_owner{nullptr};
 
   // What the servoing arm has sent, for the at-rest rule (the dashboard's reads while it
   // servos). Written by the arm with `mutex` held, in the same hold as the ServoJ it records,

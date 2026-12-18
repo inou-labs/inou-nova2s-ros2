@@ -65,8 +65,8 @@ public:
 
   // Counts alarms as the reading thread sees EVERY packet, not only the newest: one more each
   // time a packet shows an alarm (ErrorStatus, or RobotMode ERROR) after one that did not, or
-  // after an undecodable packet, or a silence longer than held_up_after_ms, or none since
-  // start(). An alarm cleared and another raised between two looks at latest() is two.
+  // after an undecodable packet or bytes thrown away as no packet, or a silence longer than
+  // held_up_after_ms, or none since start(). An alarm cleared and another raised between two looks at latest() is two.
   std::uint64_t alarm_generation() const;
 
   bool connected() const {return connected_.load();}

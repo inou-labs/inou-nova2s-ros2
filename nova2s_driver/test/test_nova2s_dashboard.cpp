@@ -827,6 +827,61 @@ TEST_F(DashboardTest, AStepAskedForWhileAReadHeldThePortIsJudgedAgainAndGoes)
   ASSERT_EQ(arm->on_deactivate(state), CallbackReturn::SUCCESS);
 }
 
+TEST_F(DashboardTest, AStepWhoseCommandChangedBeforeItWentOutIsNotSent)
+{
+  // The servo thread judged a step, then was held up; meanwhile the goal was cancelled (the
+  // command went back to where the arm is). The port was free when it got there, so only the
+  // command's count tells (Codex, on #8, round 2).
+  ASSERT_TRUE(bring_up());
+  arm = make_arm();
+  ASSERT_EQ(arm->on_configure(state), CallbackReturn::SUCCESS);
+  auto target_deg = std::make_shared<std::atomic<double>>(0.0);
+  auto held_up = std::make_shared<std::atomic<bool>>(false);
+  arm->set_before_servoj_for_test([target_deg, held_up] {
+      if (held_up->exchange(true)) {return;}
+      *target_deg = 0.0;  // cancelled
+      std::this_thread::sleep_for(40ms);  // written by the controller manager meanwhile
+    });
+  ASSERT_EQ(arm->on_activate(state), CallbackReturn::SUCCESS);
+  run_arm([target_deg](double) {return target_deg->load();});
+  std::this_thread::sleep_for(100ms);
+  *target_deg = 0.5;
+  ASSERT_TRUE(wait_until([&] {return held_up->load();}, 1000ms));
+  std::this_thread::sleep_for(300ms);
+  EXPECT_EQ(fake.count("ServoJ"), 0u);  // the step to 0.5 never went out
+  EXPECT_FALSE(arm_error);
+  EXPECT_EQ(arm->fault(), "");
+  stop_arm_loop();
+  ASSERT_EQ(arm->on_deactivate(state), CallbackReturn::SUCCESS);
+}
+
+TEST_F(DashboardTest, AnotherArmComponentsFaultDoesNotStopTheServoingArmsReads)
+{
+  // Arm B, inactive, on the same command port but reading its 30004 from elsewhere, faults; arm
+  // A servos at rest and its reads still go through (Codex, on #8, round 2).
+  FakeNova2s other_feedback;
+  fake.set_input(2, true);
+  ASSERT_TRUE(bring_up());
+  arm = make_arm();
+  ASSERT_EQ(arm->on_configure(state), CallbackReturn::SUCCESS);
+  ASSERT_EQ(arm->on_activate(state), CallbackReturn::SUCCESS);
+  run_arm([](double) {return 0.0;});
+  auto b = make_arm({{"feedback_port", std::to_string(other_feedback.feedback_port())}});
+  ASSERT_EQ(b->on_configure(state), CallbackReturn::SUCCESS);
+  other_feedback.knobs.feedback_paused = true;
+  std::this_thread::sleep_for(100ms);
+  rclcpp::Time time(0, 0, RCL_STEADY_TIME);
+  rclcpp::Duration period(0, 8000000);
+  EXPECT_EQ(b->read(time, period), return_type::ERROR);  // B's own fault
+  auto a = ask(RequestKind::kReadInput, 2);
+  EXPECT_EQ(a.result, RequestResult::kDone);
+  EXPECT_EQ(a.value, 1.0);
+  EXPECT_FALSE(arm_error);
+  b.reset();
+  stop_arm_loop();
+  ASSERT_EQ(arm->on_deactivate(state), CallbackReturn::SUCCESS);
+}
+
 TEST(AtRestRule, LendsOnlyWhenNothingOfTheArmsIsUnderway)
 {
   SharedLink::Servo servo;
@@ -952,6 +1007,26 @@ TEST_F(DashboardTest, AnAlarmClearedAndRaisedBetweenTwoLooksIsANewOne)
   fake.set_alarm_ids({9});
   fake.raise_alarm();
   std::this_thread::sleep_for(30ms);
+  cycle();
+  EXPECT_EQ(state_of("error_status"), 1.0);
+  EXPECT_EQ(state_of("alarm_ids_known"), 0.0);
+}
+
+TEST_F(DashboardTest, AnAlarmSeenAgainAcrossBrokenPacketsIsANewOne)
+{
+  // The packets of the clear do not pass the structure check; the next alarm comes in whole
+  // packets (Codex, on #8, round 2).
+  fake.set_alarm_ids({22});
+  fake.raise_alarm();
+  ASSERT_TRUE(bring_up());
+  ASSERT_TRUE(wait_until([&] {return state_of("alarm_ids_known") == 1.0;}, 1000ms));
+  fake.knobs.swallow_error_id = true;
+  fake.knobs.corrupt_packets = 4;  // about 32 ms, shorter than stale_after_ms (50)
+  fake.clear_alarm();
+  std::this_thread::sleep_for(12ms);
+  fake.set_alarm_ids({9});
+  fake.raise_alarm();
+  std::this_thread::sleep_for(60ms);
   cycle();
   EXPECT_EQ(state_of("error_status"), 1.0);
   EXPECT_EQ(state_of("alarm_ids_known"), 0.0);

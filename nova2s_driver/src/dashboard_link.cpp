@@ -30,6 +30,18 @@ void DashboardLink::close()
   socket_.close();
   buffer_.clear();
   unanswered_.clear();
+  overflowed_ = false;
+}
+
+bool DashboardLink::take_in(const std::uint8_t * data, std::size_t n)
+{
+  if (buffer_.size() + n > kMaxBufferedBytes) {
+    buffer_.clear();
+    overflowed_ = true;
+    return false;
+  }
+  buffer_.append(reinterpret_cast<const char *>(data), n);
+  return true;
 }
 
 std::size_t DashboardLink::skip_late_replies()
@@ -46,7 +58,7 @@ std::size_t DashboardLink::skip_late_replies()
     const std::size_t room = std::min(sizeof(chunk), kSkipLateRepliesBytes - taken);
     if (socket_.receive(chunk, room, &n, 0) != TcpSocket::Io::kOk) {break;}
     taken += n;
-    buffer_.append(reinterpret_cast<const char *>(chunk), n);
+    if (!take_in(chunk, n)) {return taken;}
   }
   auto end = buffer_.find(';');
   while (!unanswered_.empty() && end != std::string::npos) {
@@ -133,7 +145,10 @@ DashboardLink::Result DashboardLink::call(const std::string & command, int timeo
       socket_.close();
       return finish(Outcome::kClosed);
     }
-    buffer_.append(reinterpret_cast<const char *>(chunk), n);
+    if (!take_in(chunk, n)) {
+      result.said = "more than " + std::to_string(kMaxBufferedBytes) + " bytes and no reply";
+      return finish(Outcome::kUnreadable);
+    }
   }
 }
 

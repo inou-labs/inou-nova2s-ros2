@@ -119,14 +119,22 @@ void FeedbackReader::run()
         if (buffer.size() == just_read) {partial_since = arrived;}
         while (true) {
           auto start = find_feedback(buffer.data(), buffer.size());
+          // Bytes thrown away are a packet not read: whatever it said of the alarm is unknown,
+          // so the next alarm is a new one (Codex, on #8, round 2).
+          auto discarded = [&] {
+              std::lock_guard<std::mutex> lock(mutex_);
+              alarm_seen_ = false;
+            };
           if (start < 0) {
             // Keep a tail that may be the beginning of a packet.
             if (buffer.size() > kFeedbackBytes) {
               buffer.erase(
                 buffer.begin(), buffer.end() - static_cast<std::ptrdiff_t>(kFeedbackBytes));
+              discarded();
             }
             return;
           }
+          if (start > 0) {discarded();}
           auto decoded = decode_feedback(buffer.data() + start, buffer.size() - start, &why);
           buffer.erase(
             buffer.begin(), buffer.begin() + start + static_cast<std::ptrdiff_t>(kFeedbackBytes));

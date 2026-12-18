@@ -382,6 +382,10 @@ void FakeNova2s::accept_feedback()
       clients = feedback_clients_;
     }
     encode_feedback(f, packet);
+    if (knobs.corrupt_packets > 0) {
+      --knobs.corrupt_packets;
+      packet[48] ^= 0xff;  // the structure check: no packet to a reader
+    }
     for (int c : clients) {
       ::send(c, packet, sizeof(packet), MSG_NOSIGNAL | MSG_DONTWAIT);
     }

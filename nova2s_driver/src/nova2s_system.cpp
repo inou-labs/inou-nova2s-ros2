@@ -46,9 +46,11 @@ DashboardLink::Result Nova2sSystem::call(const std::string & command, int timeou
   return link_->link.call(command, timeout_ms);
 }
 
-std::optional<DashboardLink::Result> Nova2sSystem::call_servoj(const std::string & sentence)
+std::optional<DashboardLink::Result> Nova2sSystem::call_servoj(
+  const std::string & sentence, std::uint64_t command_seq)
 {
   if (!link_) {return DashboardLink::Result{};}
+  if (before_servoj_for_test_) {before_servoj_for_test_();}
   std::unique_lock<std::mutex> lock(link_->mutex, std::try_to_lock);
   bool waited = false;
   if (!lock.owns_lock()) {
@@ -64,6 +66,9 @@ std::optional<DashboardLink::Result> Nova2sSystem::call_servoj(const std::string
   if (!sample || !judge_feedback(*sample, true).empty()) {return std::nullopt;}
   {
     std::lock_guard<std::mutex> command_lock(mutex_);
+    // The very command the step was judged on, still the newest: a cancel or a new goal
+    // written since (however the thread was held up) is judged anew (Codex, on #8, round 2).
+    if (command_seq_ != command_seq) {return std::nullopt;}
     if (std::chrono::duration<double, std::milli>(Clock::now() - latest_command_at_).count() >
       config_.stale_after_ms)
     {
@@ -436,6 +441,13 @@ return_type Nova2sSystem::write(const rclcpp::Time &, const rclcpp::Duration &)
   auto command = to_controller_deg(position_commands_rad_);
   const ReadingMatch reading = reading_matcher_.classify(position_commands_rad_);
   std::lock_guard<std::mutex> lock(mutex_);
+  // Counted when what the servo thread would judge changes: a step judged on an older count is
+  // not sent (call_servoj; Codex, on #8, round 2).
+  if (command != latest_command_deg_ || reading != latest_command_reading_ ||
+    reading == ReadingMatch::kHeld)
+  {
+    ++command_seq_;
+  }
   latest_command_deg_ = command;
   latest_command_reading_ = reading;
   // A hold seen here is kept for the servo thread even if the next goal moves the command on
@@ -508,8 +520,9 @@ void Nova2sSystem::raise_fault(const std::string & why, bool send_stop)
       RCLCPP_ERROR(logger_, "%s%s", why.c_str(), send_stop ? "; stopping the arm" : "");
     }
   }
-  // Nothing more is lent to the dashboard's reads (at once, without the port's mutex).
-  if (link_) {link_->servo_faulted = true;}
+  // Nothing more is lent to the dashboard's reads (at once, without the port's mutex). Only by
+  // the arm that servos: another component's fault says nothing of it (Codex, on #8, round 2).
+  if (link_ && link_->servo_owner.load() == this) {link_->servo_faulted = true;}
   wake_.notify_all();
 }
 
@@ -530,9 +543,11 @@ void Nova2sSystem::stop_if_commanded(const std::string & because)
 bool Nova2sSystem::stop_and_watch(const std::string & because)
 {
   // Nothing is lent to the dashboard's reads while stopping, nor after a stop not confirmed.
-  if (link_) {link_->servo_stopping = true;}
+  // Said only by the arm that servos.
+  const bool mine = link_ && link_->servo_owner.load() == this;
+  if (mine) {link_->servo_stopping = true;}
   const bool stopped = stop_and_watch_once(because);
-  if (stopped && link_) {
+  if (stopped && mine) {
     // Stop() took the queue away and the arm was seen at rest: nothing of ours is queued (as
     // the servo loop's resume assumes).
     std::lock_guard<std::mutex> lock(link_->mutex);
@@ -632,8 +647,10 @@ void Nova2sSystem::servo_loop()
     std::array<double, 6> command;
     Clock::time_point command_at;
     ReadingMatch reading = ReadingMatch::kNo;
+    std::uint64_t command_seq = 0;
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      command_seq = command_seq_;
       command = latest_command_deg_;
       reading = latest_command_reading_;
       // The latched hold is only for stopping what was sent. With nothing sent there is
@@ -710,7 +727,7 @@ void Nova2sSystem::servo_loop()
       command, decision.t_s, config_.servo_aheadtime, config_.servo_gain);
     const auto previous = previous_send;
     previous_send = Clock::now();
-    auto sent = call_servoj(sentence);
+    auto sent = call_servoj(sentence, command_seq);
     if (!sent) {
       // Not sent: judged again at once, from the newest command and packet (a fault or a stop
       // asked for meanwhile is handled at the top of the loop).

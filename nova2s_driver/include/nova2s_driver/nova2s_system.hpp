@@ -14,10 +14,13 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "nova2s_driver/config.hpp"
@@ -55,6 +58,8 @@ public:
 
   // For the tests: why the hardware went to ERROR, or "" while it has not.
   std::string fault() const;
+  // For the tests: run on the servo thread after a ServoJ is judged, before the port is taken.
+  void set_before_servoj_for_test(std::function<void()> f) {before_servoj_for_test_ = std::move(f);}
 
 private:
   // Controller order (J1..J6, degrees) <-> URDF order (radians).
@@ -77,7 +82,9 @@ private:
   // (shared_link.hpp, SharedLink::servo). nullopt, and nothing sent, when the port was not
   // free at once (a read held it) or, judged again with it held, the arm has faulted, is being
   // ended, or its feedback or commands are stale: the caller decides again.
-  std::optional<DashboardLink::Result> call_servoj(const std::string & sentence);
+  // `command_seq`: command_seq_ when the step was judged; a newer one is not sent.
+  std::optional<DashboardLink::Result> call_servoj(
+    const std::string & sentence, std::uint64_t command_seq);
   // The arm no longer owns the port: lets the dashboard use it again.
   void done_servoing();
   // Lets go of the shared link; closes the connection when `close` (after an error, or when it
@@ -115,6 +122,8 @@ private:
   bool hold_seen_ = false;  // a kHeld since the servo thread last looked
   std::array<double, 6> hold_command_deg_{};  // the command it was, controller order
   std::chrono::steady_clock::time_point latest_command_at_{};  // when write() last ran
+  std::uint64_t command_seq_ = 0;  // counts changes of what write() hands over
+  std::function<void()> before_servoj_for_test_;  // set before activation only
   std::string fault_;
   ServoHistory history_;  // servo thread only, once it runs
 };
