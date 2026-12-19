@@ -7,14 +7,16 @@
 #   同じ偽物を相手に ros2_control_node を立て、腕とダッシュボードの
 #   2つのハードウェアコンポーネントとダッシュボードのコントローラのサービスを、端から端まで呼ぶ。
 #
-# 長く生きるブランチの守り方（docs/development/git-flow.md の CI）：push のトリガで
-# main・develop・release/*・hotfix/* を見る。
+# 長く生きるブランチの守り方（docs/development/git-flow.md の CI）：main と develop はブランチ保護で守る
+# （2026-12-19 から。strict＝PR が最新の main・develop に追いついていて、build-and-test・dashboard-e2e（humble と jazzy） が通らないとマージできない。
+# force push と削除は禁止）。マージの結果は PR が確かめた木そのものなので、push のトリガは直接 push を受けうる
+# release/*・hotfix/* だけに残す。**保護の strict を外すなら、main と develop を push のトリガに戻すこと。**
 name: CI
 
 on:
   pull_request:
   push:
-    branches: [main, develop, "release/**", "hotfix/**"]
+    branches: ["release/**", "hotfix/**"]
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
